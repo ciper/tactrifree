@@ -21,10 +21,15 @@
 #     kept unless -RebindDriver.
 #  4. Original Tactrix drivers: lists what it finds (OpenPort 2.0 driver package openport2.inf + its "openport" service,
 #     Tactrix-signed OpenPort 1.3 FTDI packages, Tactrix J2534 entries + their op20pt DLL, Tactrix certificates) and
-#     removes them only if you answer Y. No backup: reinstalling EcuFlash with its driver option puts them back.
+#     removes them (no question; each removal is shown and logged). No backup: reinstalling EcuFlash with its driver
+#     option puts them back.
 #  5. EcuFlash bridge: glu32.dll + tactrifree-bridge.ini into EcuFlash's folder (found via its uninstall entry, else
 #     the default folder). Never overwrites a glu32.dll that is not the bridge; keeps an existing ini (your settings).
-#  6. An entry in Settings > Apps for uninstalling.
+#  6. EvoScan: EvoScan loads its J2534 driver by the file name op20pt32.dll (its own folder first), not from the J2534
+#     registry. In every EvoScan folder found (<ProgramFiles(x86)>\EvoScan\*, EvoScan shortcuts) its op20pt32.dll is
+#     renamed to op20pt32.dll.tactrix and tactrifree32.dll is copied in as op20pt32.dll. No question asked; every
+#     change is shown and logged. Uninstall puts the original back.
+#  7. An entry in Settings > Apps for uninstalling.
 # Uninstall reverses every step that install recorded (install-state.json), except step 4; the cable then returns to
 # whatever driver Windows has for it after a replug.
 #
@@ -37,7 +42,7 @@
 param([switch]$Uninstall, [switch]$Plan, [string]$EcuFlashDir = '', [switch]$SkipBridge, [switch]$SkipDriver,
       [switch]$RebindDriver, [string]$SandboxRoot = '', [switch]$NoPause)
 $ErrorActionPreference = 'Stop'
-$Version   = '1.0 beta7'
+$Version   = '1.0 beta8'
 $Here      = $PSScriptRoot
 $HwIds     = @('USB\VID_0403&PID_CC4D', 'USB\VID_0403&PID_CC4C&MI_00')   # the cable, and its composite form
 $GuidEf    = '{6D1781B7-C987-4F6C-8D4F-1EFC098BEA67}'     # interface ID EcuFlash's built-in library looks for
@@ -70,6 +75,23 @@ function Step($m){ Say ''; Say "== $m" }
 function Do-It([string]$what, [scriptblock]$action){ if($Plan){ Say "   [plan] $what" } else { Say "   $what"; & $action } }
 function Save-Log(){ if($Plan){ return }; try { New-Item -ItemType Directory -Force $Dir64 | Out-Null
     Add-Content -Path $LogFile -Value $script:log -Encoding UTF8 } catch {} }
+function Is-OurDriver($p){ if(-not (Test-Path -LiteralPath $p)){ return $false }   # a copy of tactrifree32.dll (any version)
+    return [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($p)).Contains('TactriFree driver ') }
+function Find-EvoScan(){                      # every EvoScan program folder (holds EvoScan*.exe): default folders + shortcuts
+    $c = @()
+    foreach($b in @((Join-Path $PF86 'EvoScan'), (Join-Path $PF64 'EvoScan')) | Select-Object -Unique){
+        if(Test-Path -LiteralPath $b){ $c += $b; $c += @(Get-ChildItem -LiteralPath $b -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) } }
+    if(-not $Sandbox){                        # EvoScan's shortcuts are MSI-advertised: their working folder is the program folder
+        try { $sh = New-Object -ComObject WScript.Shell
+              $where = @((Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'), (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+                         (Join-Path $env:PUBLIC 'Desktop'), [Environment]::GetFolderPath('Desktop'))
+              foreach($l in @(Get-ChildItem -LiteralPath $where -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'evo ?scan' })){
+                  $k = $sh.CreateShortcut($l.FullName); $c += $k.WorkingDirectory
+                  if($k.TargetPath){ $c += (Split-Path $k.TargetPath -Parent) } } } catch {} }
+    $r = @(); foreach($d in $c){ if(-not $d){ continue }; $d = $d.TrimEnd('\')
+        if((Test-Path -LiteralPath $d) -and @(Get-ChildItem -LiteralPath $d -Filter 'evoscan*.exe' -ErrorAction SilentlyContinue).Count -and
+           -not ($r | Where-Object { $_ -ieq $d })){ $r += $d } }
+    return $r }
 function Is-Bridge($p){ if(-not (Test-Path -LiteralPath $p)){ return $false }
     return [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($p)).Contains('TactriFree EcuFlash bridge') }
 function Reg-Set($path, $values){             # $values: ordered hashtable name -> string | int
@@ -195,6 +217,7 @@ if(-not $Sandbox -and -not $Plan){
 }
 if(Get-Process ecuflash -ErrorAction SilentlyContinue){ throw 'Close EcuFlash first.' }
 foreach($pn in 'FastECU','tcuflash'){ if(Get-Process $pn -ErrorAction SilentlyContinue){ throw "Close $pn first." } }
+if(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'evoscan*' }){ throw 'Close EvoScan first.' }
 if(Get-Process javaw -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'RomRaider' }){ throw 'Close RomRaider first.' }
 
 # ================================================================= UNINSTALL
@@ -207,6 +230,17 @@ if($Uninstall){
         Do-It "remove $ef\glu32.dll (the bridge)" { Remove-Item -LiteralPath (Join-Path $ef 'glu32.dll') -Force }
         if($st -and $st.bridgeIniInstalled){ Do-It "remove $ef\tactrifree-bridge.ini" { Remove-Item -LiteralPath (Join-Path $ef 'tactrifree-bridge.ini') -Force -ErrorAction SilentlyContinue } }
     } else { Say '   no bridge found - nothing to do' }
+    Step 'EvoScan'
+    $evo = @(); if($st -and $st.evoscanDirs){ $evo += @($st.evoscanDirs) }
+    foreach($d in @(Find-EvoScan)){ if(-not ($evo | Where-Object { $_ -ieq $d })){ $evo += $d } }
+    $any = $false
+    foreach($d in $evo){ $dll = Join-Path $d 'op20pt32.dll'; $bak = Join-Path $d 'op20pt32.dll.tactrix'
+        if(Is-OurDriver $dll){ $any = $true
+            Do-It "EvoScan ($d): delete op20pt32.dll (TactriFree's copy)" { Remove-Item -LiteralPath $dll -Force }
+            if(Test-Path -LiteralPath $bak){ Do-It "EvoScan ($d): rename op20pt32.dll.tactrix back to op20pt32.dll (EvoScan's original)" { Move-Item -LiteralPath $bak $dll } } }
+        elseif((Test-Path -LiteralPath $bak) -and -not (Test-Path -LiteralPath $dll)){ $any = $true
+            Do-It "EvoScan ($d): rename op20pt32.dll.tactrix back to op20pt32.dll (EvoScan's original)" { Move-Item -LiteralPath $bak $dll } } }
+    if(-not $any){ Say '   no TactriFree copy in an EvoScan folder - nothing to do' }
     Step 'USB driver'
     # the recorded package and any other TactriFree package (left by a reinstall or an interrupted install)
     $pk = @(); if(-not $Sandbox){ $pk = @(Our-Packages | ForEach-Object { $_.pub }) }
@@ -255,8 +289,8 @@ if($Uninstall){
 foreach($f in 'x86\tactrifree32.dll','x64\tactrifree64.dll','bridge\glu32.dll','bridge\tactrifree-bridge.ini','driver\tactrifree_winusb.inf','driver\tactrifree_winusb.cat'){
     if(-not (Test-Path (Join-Path $Here $f))){ throw "Package file missing: $f (run this from the TactriFree package folder)." } }
 $st = [ordered]@{ version=$Version; installed=(Get-Date).ToString('s'); sandbox=$Sandbox; files=@(); bridgeDir=''; bridgeIniInstalled=$false;
-                  driverInf=''; certThumbprint=''; driverNote=''; tactrixRemoved=@() }
-$prev = Read-State; if($prev){ foreach($k in 'driverInf','certThumbprint','bridgeDir','bridgeIniInstalled','tactrixRemoved'){ if($prev.$k){ $st[$k] = $prev.$k } } }
+                  driverInf=''; certThumbprint=''; driverNote=''; tactrixRemoved=@(); evoscanDirs=@() }
+$prev = Read-State; if($prev){ foreach($k in 'driverInf','certThumbprint','bridgeDir','bridgeIniInstalled','tactrixRemoved','evoscanDirs'){ if($prev.$k){ $st[$k] = $prev.$k } } }
 
 Step '1. Driver files'
 Do-It "copy tactrifree32.dll -> $Dir86" { New-Item -ItemType Directory -Force $Dir86 | Out-Null; Copy-Item (Join-Path $Here 'x86\tactrifree32.dll') $Dir86 -Force }
@@ -409,11 +443,10 @@ elseif($SkipDriver){ Say '   found, but kept (-SkipDriver: the cable may still b
 else {
     Say '   found on this PC (not needed by TactriFree; reinstalling EcuFlash with its driver option puts them back):'
     foreach($i in $tx){ Say "    - $($i.text)" }
-    $yes = $false
-    if($Plan){ Say '   [plan] asks "Remove them? (Y/N)"' }
-    else { $a = Read-Host '   Remove them? (Y/N)'; $script:log.Add("   answer: $a"); $yes = ($a.Trim() -match '^[Yy]') }
-    if(-not $Plan -and -not $yes){ Say '   kept' }
-    elseif($yes){
+    # removed without asking (user decision 2026-12-03); every removal is shown and logged
+    $yes = -not $Plan
+    if($Plan){ Say '   [plan] removes them' } else { Say '   removing them:' }
+    if($yes){
         $st.tactrixRemoved = @($st.tactrixRemoved)
         $order = @{ package=0; service=1; j2534=2; cert=3 }
         foreach($i in @($tx | Sort-Object { $order[$_.kind] })){
@@ -466,7 +499,22 @@ else {
             $st.bridgeIniInstalled = $true }
         else { Say '   existing tactrifree-bridge.ini kept (your settings)' } } }
 
-Step '6. Settings > Apps entry'
+Step '6. EvoScan'
+$evo = @(Find-EvoScan)
+if(-not $evo){ Say '   EvoScan not found - nothing to do' }
+foreach($d in $evo){
+    $dll = Join-Path $d 'op20pt32.dll'; $bak = Join-Path $d 'op20pt32.dll.tactrix'
+    Say "   EvoScan found: $d"
+    if((Test-Path -LiteralPath $dll) -and -not (Is-OurDriver $dll)){
+        if(-not (Test-Path -LiteralPath $bak)){
+            Do-It "rename its op20pt32.dll (the original Tactrix driver) -> op20pt32.dll.tactrix" { Move-Item -LiteralPath $dll $bak } }
+        else { $b2 = $bak + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss')   # an earlier backup exists: keep both
+            Do-It "rename its op20pt32.dll (a Tactrix driver) -> $(Split-Path $b2 -Leaf) (the earlier op20pt32.dll.tactrix is kept)" { Move-Item -LiteralPath $dll $b2 } } }
+    elseif(Is-OurDriver $dll){ Say '   its op20pt32.dll is already TactriFree - replaced with this version' }
+    Do-It "copy tactrifree32.dll -> $dll (EvoScan loads its driver by this file name)" { Copy-Item (Join-Path $Here 'x86\tactrifree32.dll') $dll -Force }
+    if(-not ($st.evoscanDirs | Where-Object { $_ -ieq $d })){ $st.evoscanDirs = @($st.evoscanDirs) + $d } }
+
+Step '7. Settings > Apps entry'
 $setupCopy = Join-Path $Dir64 'setup\TactriFree-Setup.ps1'
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 Do-It "register 'TactriFree' for uninstall" {
@@ -481,5 +529,6 @@ if($Plan){ Say 'Plan complete - nothing was changed. Run without -Plan (as Admin
 Say 'TactriFree installed.'
 Say ' - FastECU / RomRaider / other J2534 programs: choose "TactriFree J2534 for OpenPort 2.0".'
 Say ' - EcuFlash: start it as usual (bridge log: %TEMP%\tactrifree-bridge.log).'
+if($evo){ Say ' - EvoScan: choose the OpenPort 2.0 cable (its op20pt32.dll is now TactriFree).' }
 Say ' - Driver log: %TEMP%\tactrifree-debug.log'
 if(-not $NoPause -and -not $Sandbox -and -not $Plan){ Read-Host 'Press Enter to close' | Out-Null }

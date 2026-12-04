@@ -1,4 +1,4 @@
-/* tactrifree 1.0 beta7 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.0 beta8 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.0 beta7"
+#define PRODUCT     "TactriFree driver 1.0 beta8"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -56,10 +56,11 @@ static void fmt_bytes(const unsigned char *b, int n, char *out, int outn){
     out[p]=0;
 }
 
+static DWORD g_pid; static char g_app[64] = "?"; static char g_apppath[260] = "?";
 static void dbg(const char *fmt, ...){
     if(!g_loginit) return;
     char line[1200]; SYSTEMTIME st; GetLocalTime(&st);
-    int p=_snprintf(line,sizeof line,"%02d:%02d:%02d.%03d ",st.wHour,st.wMinute,st.wSecond,st.wMilliseconds);
+    int p=_snprintf(line,sizeof line,"%02d:%02d:%02d.%03d [%lu] ",st.wHour,st.wMinute,st.wSecond,st.wMilliseconds,(unsigned long)g_pid);
     if(p<0) p=0;
     va_list ap; va_start(ap,fmt); _vsnprintf(line+p,(int)sizeof line-p-3,fmt,ap); va_end(ap);
     line[sizeof line-3]=0; int ln=(int)strlen(line); line[ln++]='\r'; line[ln++]='\n'; line[ln]=0;
@@ -870,7 +871,7 @@ static long impl_Open(const void *pName, unsigned long *pDeviceID){
       if(rc){ teardown(d); return rc; } }
 
     if(pDeviceID) *pDeviceID=d->id;
-    dbg("PassThruOpen OK: dev=%u path=%s transport=%s", d->id, d->path, d->winusb?"WinUSB":"vendor driver");
+    dbg("PassThruOpen OK: app=%s dev=%u path=%s transport=%s", g_app, d->id, d->path, d->winusb?"WinUSB":"vendor driver");
     return STATUS_NOERROR;
 }
 static Device* dev_by_id(unsigned id){ for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].id==id) return &g_dev[i]; return NULL; }
@@ -1237,10 +1238,14 @@ API PassThruStopMsgFilter(unsigned long a, unsigned long b){ ENTER(); return fin
 API PassThruStartPeriodicMsg(unsigned long a, const void *b, unsigned long *c, unsigned long d){ ENTER(); return finish(impl_StartPeriodicMsg(a,b,c,d)); }
 API PassThruStopPeriodicMsg(unsigned long a, unsigned long b){ ENTER(); return finish(impl_StopPeriodicMsg(a,b)); }
 
-BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *resv){ (void)h;(void)resv;
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *resv){ (void)resv;
     if(reason==DLL_PROCESS_ATTACH){
         if(!g_loginit){ InitializeCriticalSection(&g_loglock); g_loginit=1; }
         if(!g_init){ InitializeCriticalSection(&g_lock); g_init=1; }
-        dbg("==== %s attach; dll=%s ====", PRODUCT, DLL_REPORT);
+        g_pid=GetCurrentProcessId();
+        { DWORD n=GetModuleFileNameA(NULL,g_apppath,sizeof g_apppath); if(!n || n>=sizeof g_apppath) strcpy(g_apppath,"?");
+          else { const char *b=strrchr(g_apppath,'\\'); strncpy(g_app,b?b+1:g_apppath,sizeof g_app-1); g_app[sizeof g_app-1]=0; } }
+        { char me[260]; DWORD n=GetModuleFileNameA(h,me,sizeof me); if(!n || n>=sizeof me) strcpy(me,"?");
+          dbg("==== %s attach: program %s (pid %lu), loaded as %s; dll=%s ====", PRODUCT, g_apppath, (unsigned long)g_pid, me, DLL_REPORT); }
     }
     return TRUE; }
