@@ -42,7 +42,32 @@
 param([switch]$Uninstall, [switch]$Plan, [string]$EcuFlashDir = '', [switch]$SkipBridge, [switch]$SkipDriver,
       [switch]$RebindDriver, [string]$SandboxRoot = '', [switch]$NoPause)
 $ErrorActionPreference = 'Stop'
-$Version   = '1.0 beta8'
+$Version   = '1.0 beta9'
+# Progress log in %TEMP%: written line by line from the very start (installer.cmd writes its own lines there first), so a
+# failure at any point leaves a record; the full log is also copied to <ProgramFiles>\TactriFree\setup.log at the end.
+$TempLog   = Join-Path $env:TEMP 'tactrifree-setup.log'
+try { if((Test-Path -LiteralPath $TempLog) -and (Get-Item -LiteralPath $TempLog).Length -gt 1MB){ Move-Item -LiteralPath $TempLog ($TempLog + '.old') -Force }
+      Add-Content -LiteralPath $TempLog -Value ("{0:yyyy-MM-dd HH:mm:ss} setup started: TactriFree-Setup.ps1 {1} ({2}), user {3}, PowerShell {4} {5}-bit, from {6}" -f (Get-Date),
+          $Version, $(if($Uninstall){'uninstall'}elseif($Plan){'plan'}else{'install'}), [Environment]::UserName, $PSVersionTable.PSVersion, (8 * [IntPtr]::Size), $PSScriptRoot) -Encoding UTF8 } catch {}
+$script:curStep = 'checks before starting'
+# any error that is not handled on the spot: show it, log it in full, keep the window open
+trap {
+    $e = $_
+    $out = @('', '#####################################################################',
+             '  SETUP FAILED - please send a screenshot of this window, or the log file named below.',
+             '#####################################################################',
+             ('  step   : ' + $script:curStep), ('  error  : ' + $e.Exception.Message), ('  type   : ' + $e.Exception.GetType().FullName))
+    if($e.InvocationInfo -and $e.InvocationInfo.ScriptLineNumber){ $out += ('  where  : line ' + $e.InvocationInfo.ScriptLineNumber + ': ' + ([string]$e.InvocationInfo.Line).Trim()) }
+    $out += ('  windows: ' + [Environment]::OSVersion.VersionString + ', PowerShell ' + $PSVersionTable.PSVersion + ', ' + (8 * [IntPtr]::Size) + '-bit process')
+    $out += ('  log    : ' + $TempLog)
+    foreach($m in $out){ Write-Host $m -ForegroundColor Red
+        $l = "{0:HH:mm:ss} {1}" -f (Get-Date), $m
+        if($script:log){ $script:log.Add($l) }
+        try { Add-Content -LiteralPath $TempLog -Value $l -Encoding UTF8 } catch {} }
+    try { if($Dir64 -and (Test-Path -LiteralPath $Dir64) -and -not $Plan){ Add-Content -Path $LogFile -Value $script:log -Encoding UTF8 } } catch {}
+    if(-not $NoPause){ Read-Host 'Setup did NOT finish. Press Enter to close' | Out-Null }
+    exit 1
+}
 $Here      = $PSScriptRoot
 $HwIds     = @('USB\VID_0403&PID_CC4D', 'USB\VID_0403&PID_CC4C&MI_00')   # the cable, and its composite form
 $GuidEf    = '{6D1781B7-C987-4F6C-8D4F-1EFC098BEA67}'     # interface ID EcuFlash's built-in library looks for
@@ -70,8 +95,9 @@ $UninstKey = $RegPrefix + 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\T
 
 # ---------------------------------------------------------------- helpers
 $script:log = New-Object System.Collections.Generic.List[string]
-function Say($m){ $l = "{0:HH:mm:ss} {1}" -f (Get-Date), $m; Write-Host $m; $script:log.Add($l) }
-function Step($m){ Say ''; Say "== $m" }
+function Say($m){ $l = "{0:HH:mm:ss} {1}" -f (Get-Date), $m; Write-Host $m; $script:log.Add($l)
+    try { Add-Content -LiteralPath $TempLog -Value $l -Encoding UTF8 } catch {} }
+function Step($m){ $script:curStep = $m; Say ''; Say "== $m" }
 function Do-It([string]$what, [scriptblock]$action){ if($Plan){ Say "   [plan] $what" } else { Say "   $what"; & $action } }
 function Save-Log(){ if($Plan){ return }; try { New-Item -ItemType Directory -Force $Dir64 | Out-Null
     Add-Content -Path $LogFile -Value $script:log -Encoding UTF8 } catch {} }
@@ -531,4 +557,5 @@ Say ' - FastECU / RomRaider / other J2534 programs: choose "TactriFree J2534 for
 Say ' - EcuFlash: start it as usual (bridge log: %TEMP%\tactrifree-bridge.log).'
 if($evo){ Say ' - EvoScan: choose the OpenPort 2.0 cable (its op20pt32.dll is now TactriFree).' }
 Say ' - Driver log: %TEMP%\tactrifree-debug.log'
+Say " - Setup log: $LogFile (progress log: $TempLog)"
 if(-not $NoPause -and -not $Sandbox -and -not $Plan){ Read-Host 'Press Enter to close' | Out-Null }
