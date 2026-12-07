@@ -1,4 +1,4 @@
-/* tactrifree 1.0 beta9 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.0 beta10 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.0 beta9"
+#define PRODUCT     "TactriFree driver 1.0 beta10"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -1152,8 +1152,9 @@ static long impl_ReadMsgs(unsigned long ChannelID, void *pMsg, unsigned long *pN
         if(!out){ for(int q=0;q<nq;q++) if(d->rxq[qs[q]].head) nullbuf=1; if(nullbuf) break; }
         for(int q=0;q<nq && n<want;q++){ RxMsg *rx=dequeue_locked(d,qs[q]);
             if(rx){
+
                 PASSTHRU_MSG *o=&out[n++]; size_t dl=rx->msg.DataSize;
-                memcpy(o,&rx->msg,offsetof(PASSTHRU_MSG,Data)+dl); memset(o->Data+dl,0,sizeof o->Data-dl);
+                memcpy(o,&rx->msg,offsetof(PASSTHRU_MSG,Data)+dl);
                 free(rx); got_any=1; } }
         if(n>=want) break;
         if(!got_any){

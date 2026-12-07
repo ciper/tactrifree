@@ -42,7 +42,7 @@
 param([switch]$Uninstall, [switch]$Plan, [string]$EcuFlashDir = '', [switch]$SkipBridge, [switch]$SkipDriver,
       [switch]$RebindDriver, [string]$SandboxRoot = '', [switch]$NoPause)
 $ErrorActionPreference = 'Stop'
-$Version   = '1.0 beta9'
+$Version   = '1.0 beta10'
 # Progress log in %TEMP%: written line by line from the very start (installer.cmd writes its own lines there first), so a
 # failure at any point leaves a record; the full log is also copied to <ProgramFiles>\TactriFree\setup.log at the end.
 $TempLog   = Join-Path $env:TEMP 'tactrifree-setup.log'
