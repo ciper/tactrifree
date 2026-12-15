@@ -1,4 +1,4 @@
-TactriFree is a replacement driver setup for the OpenPort 2.0 that provides 32/64-bit J2534 interfaces and enables EcuFlash to work through a custom DLL. Tested on Windows 10/11 with Secure Boot, driver signature enforcement and Memory integrity (HVCI) all enabled.
+TactriFree is a replacement driver setup for the OpenPort 2.0 that provides 32/64-bit J2534 interfaces and enables EcuFlash/Evoscan to work through a custom DLL. Tested on Windows 10/11 with Secure Boot, driver signature enforcement and Memory integrity (HVCI) all enabled.
 
 For Windows 7, 8 use https://github.com/ciper/tactrifree-78
 
@@ -8,6 +8,6 @@ Details:
 - Evoscan includes an outdated openport driver that this installer renames and replaces with its own file. 
 - If ECUFlash/Evoscan are installed afterward run the Tactrifree installer again so it can place the necessary files into their folders
 
-EcuFlash 1.44.4870 (the version TactriFree was tested with): https://drive.google.com/file/d/11rm2t4Nmlz0wD0WsUBhuyRLvZcSukvC8/view
+EcuFlash 1.44.4870 https://drive.google.com/file/d/11rm2t4Nmlz0wD0WsUBhuyRLvZcSukvC8/view
 SHA-256: E9242D8882530FC320164F13E4107CEFF9C862F5BD2E66DEBDBEBE4895FFFA0B
 When installing EcuFlash, decline its driver install prompts (the installer also looks for the original drivers and removes them)
