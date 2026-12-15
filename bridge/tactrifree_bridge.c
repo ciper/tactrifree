@@ -1,4 +1,4 @@
-/* tactrifree 1.2 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.3 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #if !defined(_M_IX86)
 #error the EcuFlash bridge is 32-bit x86 only (EcuFlash is a 32-bit program; the hooks are x86 code)
@@ -25,6 +25,7 @@ typedef struct { union { NTSTATUS Status; PVOID Pointer; }; ULONG_PTR Informatio
 
 static char g_fakefw[16]="1.17.4869"; static int g_block=1;
 static int g_trace=1;
+static int g_blocklic=1;
 static int g_blocknet=1; static volatile LONG g_netblocked;     static char g_testblock[16]="";
 static wchar_t g_testpath[64];
 
@@ -400,6 +401,19 @@ static unsigned long att_short(const unsigned char *d, ULONG n){
     if(!dig || ds>4128) return 0;
     ULONG carried=n-(e+1); return ds>carried ? ds-carried : 0; }
 
+static int lic_update(const unsigned char *d, ULONG n, unsigned *seq){
+    ULONG i=0; while(i<n && (d[i]=='\r'||d[i]=='\n'||d[i]==' ')) i++;
+    if(n-i<8 || d[i]!='a' || d[i+1]!='t' || d[i+2]!='p') return 0;
+    ULONG e=i; while(e<n && e<i+48 && d[e]!='\n') e++;
+    if(e>=n || d[e]!='\n') return 0;
+    unsigned long f[3]={0,0,0}; int nf=0; ULONG k=i+3;
+    while(k<e && nf<3){ while(k<e && d[k]==' ') k++; if(k>=e || d[k]<'0' || d[k]>'9') break;
+        unsigned long v=0; while(k<e && d[k]>='0' && d[k]<='9'){ v=v*10+(unsigned long)(d[k]-'0'); k++; } f[nf++]=v; }
+    if(nf<3 || f[0]!=4 || f[1]<2) return 0;
+    if(e+2>=n) return 0;
+    if(d[e+1]!=0x0A || d[e+2]!=0x00) return 0;
+    *seq=(unsigned)f[2]; return 1; }
+
 static int scan_write_ex(const unsigned char *d, ULONG n, char *why, unsigned long *att_left, int *stopped){
     ULONG i=0; *att_left=0; *stopped=0;
     for(int line=0; line<64; line++){
@@ -437,6 +451,16 @@ static NTSTATUS NTAPI hWrite(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,IOSB *io,PVO
             if(sn-s0>0 && sn-s0<sizeof b->pl){ memcpy(b->pl,sd+s0,sn-s0); b->pllen=(int)(sn-s0); } }
         if(tmp) HeapFree(GetProcessHeap(),0,tmp); }
     LeaveCriticalSection(&b->wcs);
+    unsigned lseq=0;
+    if(!blk && g_blocklic && cont==0 && lic_update(d,len,&lseq)){
+        b->nblocked++;
+        logf_("*** BLOCKED (cable licence update, APP_SERVICE 4 sub-command 10, %lu B): not sent to the cable; EcuFlash gets \"are 7 %u\"",
+              (unsigned long)len,lseq);
+        if(!init_session(b) || b->gone){ set_io(io,ST_NOT_CONNECTED,0); if(ev) SetEvent(ev); leave_br(b); return ST_NOT_CONNECTED; }
+        set_io(io,ST_SUCCESS,len); if(ev) SetEvent(ev);
+        char rep[32]; int rn=_snprintf(rep,sizeof rep,"are 7 %u\r\n",lseq);
+        EnterCriticalSection(&b->cs); ring_put(b,(unsigned char*)rep,rn); serve(b); LeaveCriticalSection(&b->cs);
+        leave_br(b); return ST_SUCCESS; }
     if(blk){ fmt_bytes(d,(int)len,pv,sizeof pv); b->nblocked++;
         logf_("*** BLOCKED (%s)%s: %s - not sent to the cable; reported as written",why,b->boot?" [cable in bootloader]":"",pv);
         set_io(io,ST_SUCCESS,len); if(ev) SetEvent(ev); leave_br(b); return ST_SUCCESS; }
@@ -548,12 +572,13 @@ static void read_ini(HINSTANCE hi){
     if(strlen(v)>=5 && strlen(v)<15) strcpy(g_fakefw,v);
     g_block=GetPrivateProfileIntA("bridge","BlockFirmware",1,p)!=0;
     g_blocknet=GetPrivateProfileIntA("bridge","BlockInternet",1,p)!=0;
+    g_blocklic=GetPrivateProfileIntA("bridge","BlockLicenseUpdate",1,p)!=0;
     g_trace=GetPrivateProfileIntA("bridge","LogTraffic",1,p)!=0;
     GetPrivateProfileStringA("bridge","TestBlock","",g_testblock,sizeof g_testblock,p); _strlwr(g_testblock);
     { char tp[64]; GetPrivateProfileStringA("bridge","TestPath","",tp,sizeof tp,p); _strlwr(tp);
       MultiByteToWideChar(CP_ACP,0,tp,-1,g_testpath,64); } }
 
-#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.2 (0.14, 2026-11-23)"
+#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.3 (0.15, 2026-12-15)"
 __declspec(dllexport) const char * __cdecl TactriFreeBridgeVersion(void){ return BRIDGE_VERSION; }
 
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD r, LPVOID rs){ (void)rs;
@@ -576,8 +601,8 @@ BOOL WINAPI DllMain(HINSTANCE hi, DWORD r, LPVOID rs){ (void)rs;
         char host[MAX_PATH]; GetModuleFileNameA(NULL,host,MAX_PATH);
         if(g_tls>=64){ logf_("TactriFree bridge: TLS slot unavailable - bridge NOT active in %s",host); return TRUE; }
         int n=install();
-        logf_("==== %s attach: %s | hooks %d | firmware reported '%s' | firmware block %s | internet block %s | traffic log %s%s%s ====",
-              BRIDGE_VERSION,host,n,g_fakefw,g_block?"ON":"OFF",g_blocknet?"ON":"OFF",g_trace?"ON":"OFF",g_testblock[0]?" | TestBlock=":"",g_testblock);
+        logf_("==== %s attach: %s | hooks %d | firmware reported '%s' | firmware block %s | licence-update block %s | internet block %s | traffic log %s%s%s ====",
+              BRIDGE_VERSION,host,n,g_fakefw,g_block?"ON":"OFF",g_blocklic?"ON":"OFF",g_blocknet?"ON":"OFF",g_trace?"ON":"OFF",g_testblock[0]?" | TestBlock=":"",g_testblock);
         if(n<=0) logf_("hooks NOT installed - EcuFlash runs unbridged");
         if(g_glu_missing) logf_("WARNING: %d glu32 function(s) not found in System32\\glu32.dll - EcuFlash crashes if it calls one", g_glu_missing);
     }

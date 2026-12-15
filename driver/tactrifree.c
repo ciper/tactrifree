@@ -1,4 +1,4 @@
-/* tactrifree 1.2 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.3 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.2"
+#define PRODUCT     "TactriFree driver 1.3"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -997,6 +997,9 @@ static long dev_ioctl(Device *d, unsigned long IoctlID, const void *pInput, void
           if(!pInput || !pOutput) return ERR_FAILED;
           const unsigned *in=(const unsigned*)pInput; unsigned len=in[0], svcid=in[1];
           if(len > 0x80) return ERR_FAILED;
+
+          if(svcid==4 && len>=2 && ((const unsigned char*)pInput)[8]==0x0A && ((const unsigned char*)pInput)[9]==0x00){
+              spec(7,"cable licence update not sent (TactriFree)"); return ERR_FAILED; }
           unsigned seq=next_seq(d); unsigned char buf[64+0x80];
           int n=snprintf((char*)buf,64,"atp %u %u %u\r\n",svcid,len,seq);
           memcpy(buf+n,(const unsigned char*)pInput+8,len);
