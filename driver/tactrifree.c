@@ -1,4 +1,4 @@
-/* tactrifree 1.0 beta10 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.2 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.0 beta10"
+#define PRODUCT     "TactriFree driver 1.2"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -155,7 +155,7 @@ typedef struct Device {
 
     struct { unsigned char buf[0x1008]; int len; unsigned ts; } kacc[10];
     unsigned progv;
-    char fw[16];
+    char fw[64];
     volatile LONG gone;
     volatile LONG bprobe, bfound;
     char bbuf[640]; int blen;
@@ -489,6 +489,7 @@ static void enqueue_rx(Device *d, int internal, unsigned char status, const unsi
             d->kacc[kslot].ts = ts;
             if(!(status & 8))
                 enqueue_q(d,internal, (unsigned)(status>>5)&1, ts, d->kacc[kslot].buf, d->kacc[kslot].len, d->kacc[kslot].len);
+            d->kacc[kslot].len = 0;
         } else {
             if((unsigned)(dcount + d->kacc[kslot].len) > 0xFE0u){
                 enqueue_q(d,internal, (unsigned)(status>>5)&1, d->kacc[kslot].ts, d->kacc[kslot].buf, d->kacc[kslot].len, d->kacc[kslot].len);
@@ -827,8 +828,9 @@ static volatile LONG g_next_dev = 1;
 static void fw_from_identity(Device *d, const char *line){
     static const char pfx[]="main code version : ";
     const char *p=strstr(line,pfx); d->fw[0]=0; if(!p) return;
-    char tmp[32]; snprintf(tmp,sizeof tmp,"%.20s\r\n",p+sizeof pfx-1);
-    memcpy(d->fw,tmp,9); d->fw[9]=0;
+
+    p+=sizeof pfx-1; int n=0; while(p[n] && p[n]!='\r' && p[n]!='\n' && p[n]!=' ' && n<(int)sizeof d->fw-1) n++;
+    memcpy(d->fw,p,n); d->fw[n]=0;
 }
 static long impl_Open(const void *pName, unsigned long *pDeviceID){
     (void)pName;
@@ -872,6 +874,7 @@ static long impl_Open(const void *pName, unsigned long *pDeviceID){
 
     if(pDeviceID) *pDeviceID=d->id;
     dbg("PassThruOpen OK: app=%s dev=%u path=%s transport=%s", g_app, d->id, d->path, d->winusb?"WinUSB":"vendor driver");
+    timeBeginPeriod(1);
     return STATUS_NOERROR;
 }
 static Device* dev_by_id(unsigned id){ for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].id==id) return &g_dev[i]; return NULL; }
@@ -893,6 +896,7 @@ static long impl_Close(unsigned long DeviceID){
     unsigned zs=next_seq(d); char cmd[32]; int n=snprintf(cmd,sizeof cmd,"atz %u\r\n", zs);
     Reply*r=NULL; long rc=cmd_wait(d,cmd,n,zs,500,&r); if(r)free(r);
     teardown(d);
+    timeEndPeriod(1);
     return rc;
 }
 static long impl_Connect(unsigned long DeviceID, unsigned long ProtocolID, unsigned long Flags,
@@ -908,7 +912,7 @@ static long impl_Connect(unsigned long DeviceID, unsigned long ProtocolID, unsig
     ch->baud = BaudRate;
     unsigned seq=next_seq(d);
 
-    unsigned long f4 = pChannelID ? *pChannelID : 0;
+    unsigned long f4 = 0;
     char cmd[128]; int n=snprintf(cmd,sizeof cmd,"ato%u %lu %lu %lu %u\r\n", ch->internal, (unsigned long)Flags, (unsigned long)BaudRate, f4, seq);
     Reply*r=NULL; long rc=cmd_wait(d,cmd,n,seq,500,&r); if(r)free(r);
     if(rc){ ch->used=0; dbg("Connect proto=%lu -> rc=%ld", (unsigned long)ProtocolID, rc); return rc; }
@@ -980,7 +984,7 @@ static long dev_ioctl(Device *d, unsigned long IoctlID, const void *pInput, void
           unsigned pin=16;
           if(IoctlID==READ_PROG_VOLTAGE){
 
-              if(!pInput){ t_keep=1; return (long)d->progv; }
+              if(!pInput){ if(!pOutput) return ERR_NULL_PARAMETER; *(unsigned*)pOutput=d->progv; return STATUS_NOERROR; }
               pin=*(const unsigned*)pInput;
           }
           if(!pOutput) return ERR_NULL_PARAMETER;
@@ -1013,10 +1017,10 @@ static long chan_ioctl(Device *d, Channel *ch, unsigned long IoctlID, const void
 
       case GET_CONFIG: { if(!pInput) return ERR_NULL_PARAMETER; SCONFIG_LIST*L=(SCONFIG_LIST*)pInput; long rc=0;
                          if(L->NumOfParams && !L->ConfigPtr) return ERR_NULL_PARAMETER;
-                         for(unsigned i=0;i<L->NumOfParams;i++) rc=do_getconfig(d,ch->internal,&L->ConfigPtr[i]); return rc; }
+                         for(unsigned i=0;i<L->NumOfParams;i++){ long r1=do_getconfig(d,ch->internal,&L->ConfigPtr[i]); if(r1 && !rc) rc=r1; } return rc; }
       case SET_CONFIG: { if(!pInput) return ERR_NULL_PARAMETER; SCONFIG_LIST*L=(SCONFIG_LIST*)pInput; long rc=0;
                          if(L->NumOfParams && !L->ConfigPtr) return ERR_NULL_PARAMETER;
-                         for(unsigned i=0;i<L->NumOfParams;i++) rc=do_setconfig(d,ch->internal,&L->ConfigPtr[i]); return rc; }
+                         for(unsigned i=0;i<L->NumOfParams;i++){ long r1=do_setconfig(d,ch->internal,&L->ConfigPtr[i]); if(r1 && !rc) rc=r1; } return rc; }
       case CLEAR_TX_BUFFER: return STATUS_NOERROR;
       case CLEAR_RX_BUFFER: clear_q(d,(int)ch->internal); return STATUS_NOERROR;
       case CLEAR_PERIODIC_MSGS: {
@@ -1058,7 +1062,8 @@ static long chan_ioctl(Device *d, Channel *ch, unsigned long IoctlID, const void
           Reply*r=NULL; long rc=cmd_wait(d,(char*)buf,n,seq,5000,&r);
 
           if(!rc && pOutput){
-              PASSTHRU_MSG *om=(PASSTHRU_MSG*)pOutput; memset(om,0,sizeof *om);
+
+              PASSTHRU_MSG *om=(PASSTHRU_MSG*)pOutput; memset(om,0,offsetof(PASSTHRU_MSG,Data));
               if(r && r->rtype=='y'){
                   int len=r->tlen; if(len>PASSTHRU_MSG_DATA_SIZE) len=PASSTHRU_MSG_DATA_SIZE;
                   om->ProtocolID=proto_j2534((unsigned)r->result); om->DataSize=(unsigned)len; om->ExtraDataIndex=(unsigned)len;
@@ -1079,7 +1084,8 @@ static long impl_Ioctl(unsigned long ChannelID, unsigned long IoctlID, const voi
       case TX_IOCTL_GET_DEVICE_INSTANCES: t_keep=1; return get_device_instances(pOutput);
       case TX_IOCTL_APP_SERVICE: case READ_VBATT: case READ_PROG_VOLTAGE: case TX_IOCTL_SET_DEV_DEBUG_FLAGS:
           if(ChannelID==0){
-              for(int i=0;i<8;i++) if(g_dev[i].used==1){ t_keep=1; return STATUS_NOERROR; }
+
+              for(int i=0;i<8;i++) if(g_dev[i].used==1) return dev_ioctl(&g_dev[i],IoctlID,pInput,pOutput);
               spec(8,"no device connected"); return ERR_DEVICE_NOT_CONNECTED; }
           d=dev_by_id(ChannelID);
           if(!d){ ch=chan_by_id(ChannelID,&d); if(!ch) return bad_chan(); }
@@ -1112,7 +1118,7 @@ static long impl_WriteMsgs(unsigned long ChannelID, const void *pMsg, unsigned l
 
     if(!m || !pNumMsgs){ set_err("WriteMsgs: NULL message or count"); return ERR_NULL_PARAMETER; }
 
-    double t0=now_ms(); long rc=0;
+    double t0=now_ms(); long rc=0; unsigned long sent=0;
     for(unsigned i=0;i<*pNumMsgs;i++){
         long tmo=(long)Timeout;
         if(Timeout && i){ tmo=(long)Timeout-(long)(now_ms()-t0); if(tmo<0){ set_err("WriteMsgs timeout"); rc=ERR_TIMEOUT; break; } }
@@ -1136,7 +1142,9 @@ static long impl_WriteMsgs(unsigned long ChannelID, const void *pMsg, unsigned l
             else { spec(9,"timeout writing to the device"); rc=ERR_TIMEOUT; }
             break; }
         if(tmo){ Reply*r=NULL; rc=cmd_wait(d,(char*)buf,0,seq,(DWORD)tmo,&r); if(r)free(r); if(rc) break; }
+        sent++;
     }
+    *pNumMsgs=sent;
     return rc;
 }
 static long impl_ReadMsgs(unsigned long ChannelID, void *pMsg, unsigned long *pNumMsgs, unsigned long Timeout){
@@ -1149,12 +1157,14 @@ static long impl_ReadMsgs(unsigned long ChannelID, void *pMsg, unsigned long *pN
     EnterCriticalSection(&d->qlock);
     for(;;){
         int got_any=0;
-        if(!out){ for(int q=0;q<nq;q++) if(d->rxq[qs[q]].head) nullbuf=1; if(nullbuf) break; }
+        if(!out){ nullbuf=1; break; }
         for(int q=0;q<nq && n<want;q++){ RxMsg *rx=dequeue_locked(d,qs[q]);
             if(rx){
 
                 PASSTHRU_MSG *o=&out[n++]; size_t dl=rx->msg.DataSize;
                 memcpy(o,&rx->msg,offsetof(PASSTHRU_MSG,Data)+dl);
+
+                if(qs[q]==(int)ch->internal){ unsigned in=ch->internal; if(in==3||in==4||in==7||in==8||in==9) o->ProtocolID=(unsigned long)ch->protocol; }
                 free(rx); got_any=1; } }
         if(n>=want) break;
         if(!got_any){

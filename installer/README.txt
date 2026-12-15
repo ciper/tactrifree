@@ -1,1 +1,1 @@
-tactrifree 1.0 beta10
+tactrifree 1.2
