@@ -1,4 +1,4 @@
-/* tactrifree 1.3 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.4 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.3"
+#define PRODUCT     "TactriFree driver 1.4"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -28,6 +28,16 @@ static DWORD g_dbgflags = 0;
 
 #define OP20_LOG_NAME "tactrifree-debug.log"
 static CRITICAL_SECTION g_loglock; static int g_loginit = 0;
+
+static CRITICAL_SECTION g_logfilelock, g_lqctl;
+#define LOGQ_BYTES (1u<<20)
+static char *g_lq; static unsigned g_lqr, g_lqn; static unsigned long g_lqdrop; static int g_lqon;
+static HANDLE g_lqev, g_lqthr; static volatile LONG g_lqstop;
+static char g_lqtmp[65536];
+static void log_init_once(void){
+    if(g_loginit) return;
+    InitializeCriticalSection(&g_loglock); InitializeCriticalSection(&g_logfilelock); InitializeCriticalSection(&g_lqctl);
+    g_loginit=1; }
 static FILE *g_logf = NULL; static long g_logbytes = 0; static long g_logmax = 0;
 static long log_max(void){
     if(g_logmax>0) return g_logmax;
@@ -56,15 +66,7 @@ static void fmt_bytes(const unsigned char *b, int n, char *out, int outn){
     out[p]=0;
 }
 
-static DWORD g_pid; static char g_app[64] = "?"; static char g_apppath[260] = "?";
-static void dbg(const char *fmt, ...){
-    if(!g_loginit) return;
-    char line[1200]; SYSTEMTIME st; GetLocalTime(&st);
-    int p=_snprintf(line,sizeof line,"%02d:%02d:%02d.%03d [%lu] ",st.wHour,st.wMinute,st.wSecond,st.wMilliseconds,(unsigned long)g_pid);
-    if(p<0) p=0;
-    va_list ap; va_start(ap,fmt); _vsnprintf(line+p,(int)sizeof line-p-3,fmt,ap); va_end(ap);
-    line[sizeof line-3]=0; int ln=(int)strlen(line); line[ln++]='\r'; line[ln++]='\n'; line[ln]=0;
-    EnterCriticalSection(&g_loglock);
+static void log_file_write_locked(const char *line, int ln){
     log_open_locked();
     if(g_logf){
         fwrite(line,1,(size_t)ln,g_logf); fflush(g_logf); g_logbytes+=ln;
@@ -77,7 +79,76 @@ static void dbg(const char *fmt, ...){
             log_open_locked();
         }
     }
-    LeaveCriticalSection(&g_loglock);
+}
+
+static void log_drain_locked(void){
+    if(!g_lq) return;
+    for(;;){
+        unsigned n=0; unsigned long dr;
+        EnterCriticalSection(&g_loglock);
+        while(n<sizeof g_lqtmp && g_lqn){
+            unsigned c=g_lqn, toend=LOGQ_BYTES-g_lqr, room=(unsigned)sizeof g_lqtmp-n;
+            if(c>toend) c=toend; if(c>room) c=room;
+            memcpy(g_lqtmp+n,g_lq+g_lqr,c); g_lqr=(g_lqr+c)%LOGQ_BYTES; g_lqn-=c; n+=c; }
+        dr=g_lqdrop; g_lqdrop=0;
+        LeaveCriticalSection(&g_loglock);
+        if(n) log_file_write_locked(g_lqtmp,(int)n);
+        if(dr){ char m[120]; int k=_snprintf(m,sizeof m,"   (%lu log line(s) dropped: the disk was too slow for the log)\r\n",dr);
+                if(k>0) log_file_write_locked(m,k); }
+        if(!n && !dr) break; } }
+static DWORD WINAPI log_writer(void *arg){
+    HMODULE ref=(HMODULE)arg;
+    while(!InterlockedCompareExchange(&g_lqstop,0,0)){
+        WaitForSingleObject(g_lqev,1000);
+        EnterCriticalSection(&g_logfilelock); log_drain_locked(); LeaveCriticalSection(&g_logfilelock); }
+    EnterCriticalSection(&g_logfilelock); log_drain_locked(); LeaveCriticalSection(&g_logfilelock);
+    if(ref) FreeLibraryAndExitThread(ref,0);
+    return 0; }
+static void log_writer_start(void){
+    EnterCriticalSection(&g_lqctl);
+    if(!g_lqthr){
+        if(!g_lq) g_lq=(char*)malloc(LOGQ_BYTES);
+        if(!g_lqev) g_lqev=CreateEventA(NULL,FALSE,FALSE,NULL);
+        if(g_lq && g_lqev){
+            HMODULE me=NULL; if(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,(LPCSTR)(void*)log_writer,&me)) me=NULL;
+            InterlockedExchange(&g_lqstop,0);
+            g_lqthr=CreateThread(NULL,0,log_writer,me,0,NULL);
+            if(g_lqthr){ EnterCriticalSection(&g_loglock); g_lqon=1; LeaveCriticalSection(&g_loglock); }
+            else if(me) FreeLibrary(me); } }
+    LeaveCriticalSection(&g_lqctl); }
+static void log_writer_stop(void){
+    EnterCriticalSection(&g_lqctl);
+    if(g_lqthr){
+        EnterCriticalSection(&g_loglock); g_lqon=0; LeaveCriticalSection(&g_loglock);
+        InterlockedExchange(&g_lqstop,1); SetEvent(g_lqev);
+        if(WaitForSingleObject(g_lqthr,5000)==WAIT_OBJECT_0){ CloseHandle(g_lqthr); g_lqthr=NULL; }
+        else { CloseHandle(g_lqthr); g_lqthr=NULL; g_lqev=NULL; }
+    }
+    LeaveCriticalSection(&g_lqctl); }
+
+static DWORD g_pid; static char g_app[64] = "?"; static char g_apppath[260] = "?";
+static void dbg(const char *fmt, ...){
+    if(!g_loginit) return;
+    char line[1200]; SYSTEMTIME st; GetLocalTime(&st);
+    int p=_snprintf(line,sizeof line,"%02d:%02d:%02d.%03d [%lu] ",st.wHour,st.wMinute,st.wSecond,st.wMilliseconds,(unsigned long)g_pid);
+    if(p<0) p=0;
+    va_list ap; va_start(ap,fmt); _vsnprintf(line+p,(int)sizeof line-p-3,fmt,ap); va_end(ap);
+    line[sizeof line-3]=0; int ln=(int)strlen(line); line[ln++]='\r'; line[ln++]='\n'; line[ln]=0;
+    if(g_lqon){
+        int queued=0;
+        EnterCriticalSection(&g_loglock);
+        if(g_lqon){ queued=1;
+            if(g_lqn+(unsigned)ln<=LOGQ_BYTES){
+                unsigned w=(g_lqr+g_lqn)%LOGQ_BYTES, first=LOGQ_BYTES-w; if(first>(unsigned)ln) first=(unsigned)ln;
+                memcpy(g_lq+w,line,first); if((unsigned)ln>first) memcpy(g_lq,line+first,(unsigned)ln-first);
+                g_lqn+=(unsigned)ln; }
+            else g_lqdrop++; }
+        LeaveCriticalSection(&g_loglock);
+        if(queued){ SetEvent(g_lqev); return; } }
+    EnterCriticalSection(&g_logfilelock);
+    log_drain_locked();
+    log_file_write_locked(line,ln);
+    LeaveCriticalSection(&g_logfilelock);
 }
 #define dbgv dbg
 
@@ -834,7 +905,7 @@ static void fw_from_identity(Device *d, const char *line){
 }
 static long impl_Open(const void *pName, unsigned long *pDeviceID){
     (void)pName;
-    if(!g_loginit){ InitializeCriticalSection(&g_loglock); g_loginit=1; }
+    log_init_once();
     if(!g_init){ InitializeCriticalSection(&g_lock); g_init=1; }
     char path[512]; int winusb=0;
     if(!find_device(0, path, sizeof path, &winusb)){
@@ -874,6 +945,7 @@ static long impl_Open(const void *pName, unsigned long *pDeviceID){
 
     if(pDeviceID) *pDeviceID=d->id;
     dbg("PassThruOpen OK: app=%s dev=%u path=%s transport=%s", g_app, d->id, d->path, d->winusb?"WinUSB":"vendor driver");
+    log_writer_start();
     timeBeginPeriod(1);
     return STATUS_NOERROR;
 }
@@ -897,6 +969,7 @@ static long impl_Close(unsigned long DeviceID){
     Reply*r=NULL; long rc=cmd_wait(d,cmd,n,zs,500,&r); if(r)free(r);
     teardown(d);
     timeEndPeriod(1);
+    { int any=0; for(int i=0;i<8;i++) if(g_dev[i].used==1) any=1; if(!any) log_writer_stop(); }
     return rc;
 }
 static long impl_Connect(unsigned long DeviceID, unsigned long ProtocolID, unsigned long Flags,
@@ -1254,7 +1327,7 @@ API PassThruStopPeriodicMsg(unsigned long a, unsigned long b){ ENTER(); return f
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *resv){ (void)resv;
     if(reason==DLL_PROCESS_ATTACH){
-        if(!g_loginit){ InitializeCriticalSection(&g_loglock); g_loginit=1; }
+        log_init_once();
         if(!g_init){ InitializeCriticalSection(&g_lock); g_init=1; }
         g_pid=GetCurrentProcessId();
         { DWORD n=GetModuleFileNameA(NULL,g_apppath,sizeof g_apppath); if(!n || n>=sizeof g_apppath) strcpy(g_apppath,"?");
@@ -1262,4 +1335,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, void *resv){ (void)resv;
         { char me[260]; DWORD n=GetModuleFileNameA(h,me,sizeof me); if(!n || n>=sizeof me) strcpy(me,"?");
           dbg("==== %s attach: program %s (pid %lu), loaded as %s; dll=%s ====", PRODUCT, g_apppath, (unsigned long)g_pid, me, DLL_REPORT); }
     }
+    else if(reason==DLL_PROCESS_DETACH && resv && g_loginit && g_lq){
+        if(TryEnterCriticalSection(&g_logfilelock)){
+            if(TryEnterCriticalSection(&g_loglock)){ g_lqon=0; LeaveCriticalSection(&g_loglock); log_drain_locked(); }
+            LeaveCriticalSection(&g_logfilelock); } }
     return TRUE; }
