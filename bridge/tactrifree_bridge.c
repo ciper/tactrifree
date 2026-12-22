@@ -1,4 +1,4 @@
-/* tactrifree 1.4 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.5 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #if !defined(_M_IX86)
 #error the EcuFlash bridge is 32-bit x86 only (EcuFlash is a 32-bit program; the hooks are x86 code)
@@ -88,6 +88,7 @@ typedef struct Pend { IOSB *iosb; HANDLE ev; unsigned char *buf; ULONG len; DWOR
 #define NRD 10
 typedef struct Br {
     HANDLE h; int winusb, boot; volatile LONG used, stop, gone, inited;
+    HANDLE pwr; volatile LONG pwr_on, pwr_last;
     volatile LONG busy; CRITICAL_SECTION wcs;
     CRITICAL_SECTION ics;
     WINUSB_INTERFACE_HANDLE wu0, wuassoc, wuio; UCHAR pin, pout; ULONG mps;
@@ -226,7 +227,19 @@ static void observe(Br *b, const unsigned char *d, int n){
         if(i>0){ memmove(b->ob,b->ob+i,(size_t)(b->oblen-i)); b->oblen-=i; }
         else if(b->oblen==(int)sizeof b->ob){ if(tr_ok(b)) logf_("RX: %d B without a line end - not shown",b->oblen); b->oblen=0; } } }
 
+static void pwr_touch(Br *b){
+    if(!b->pwr){ static wchar_t why[]=L"TactriFree: EcuFlash is using the OpenPort 2.0 cable"; REASON_CONTEXT rc; memset(&rc,0,sizeof rc);
+        rc.Version=POWER_REQUEST_CONTEXT_VERSION; rc.Flags=POWER_REQUEST_CONTEXT_SIMPLE_STRING; rc.Reason.SimpleReasonString=why;
+        HANDLE h=PowerCreateRequest(&rc); if(h==INVALID_HANDLE_VALUE || !h) return;
+        if(InterlockedCompareExchangePointer(&b->pwr,h,NULL)) CloseHandle(h); }
+    InterlockedExchange(&b->pwr_last,(LONG)GetTickCount());
+    if(!InterlockedExchange(&b->pwr_on,1)) PowerSetRequest(b->pwr,PowerRequestSystemRequired); }
+static void pwr_check(Br *b,int drop){
+    if(!b->pwr || !b->pwr_on) return; DWORD last=(DWORD)b->pwr_last;
+    if((drop || GetTickCount()-last>60000) && InterlockedExchange(&b->pwr_on,0)) PowerClearRequest(b->pwr,PowerRequestSystemRequired); }
+
 static void release_stale(Br *b){
+    pwr_check(b,0);
     EnterCriticalSection(&b->cs);
     if(b->armed && GetTickCount()-b->armed_at>2000){ ring_put(b,b->line,b->linelen); b->linelen=0; b->armed=0; serve(b); }
     LeaveCriticalSection(&b->cs); }
@@ -467,7 +480,7 @@ static NTSTATUS NTAPI hWrite(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,IOSB *io,PVO
     if(!init_session(b) || b->gone){ set_io(io,ST_NOT_CONNECTED,0); if(ev) SetEvent(ev); leave_br(b); return ST_NOT_CONNECTED; }
     for(ULONG i=cont;i+3<=len && i<cont+12;i++) if(d[i]=='a'&&d[i+1]=='t'&&d[i+2]=='i'&&(i+3==len||d[i+3]=='\r'||d[i+3]=='\n')){
         EnterCriticalSection(&b->cs); b->armed=1; b->armed_at=GetTickCount(); b->linelen=0; LeaveCriticalSection(&b->cs); break; }
-    b->nwrites++; b->txbytes+=len;
+    b->nwrites++; b->txbytes+=len; guard(1); pwr_touch(b); guard(0);
     if(g_trace && cont<len) fmt_bytes(d+cont,(int)(len-cont),pv,sizeof pv);
     if(!b->winusb){ NTSTATUS st=oWrite(h,ev,apc,ctx,io,buf,len,off,key);
         if(g_trace && cont<len){ guard(1); if(tr_ok(b)) logf_("TX[%lu]: %s",(unsigned long)(len-cont),pv); guard(0); }
@@ -496,6 +509,7 @@ static NTSTATUS NTAPI hClose(HANDLE h){
     int ended = !b->busy;
     if(b->wuio){ wu.AbortPipe(b->wuio,b->pin); wu.AbortPipe(b->wuio,b->pout); }
     if(b->thread){ CancelIoEx(b->h,NULL); if(WaitForSingleObject(b->thread,5000)!=WAIT_OBJECT_0) ended=0; CloseHandle(b->thread); }
+    { pwr_check(b,1); HANDLE p=b->pwr; b->pwr=NULL; if(p) CloseHandle(p); }
     if(b->inited>=2) logf_("close cable h=%p: %lu writes / %llu B, %lu reads served, %llu B received, %lu blocked%s",
                         h,b->nwrites,b->txbytes,b->nreads,b->rxbytes,b->nblocked,b->gone?", cable was removed":"");
     { LONG k=InterlockedExchange(&b->tr_skip,0); if(k) logf_("   (%ld more traffic lines not logged)",(long)k); }
@@ -578,7 +592,7 @@ static void read_ini(HINSTANCE hi){
     { char tp[64]; GetPrivateProfileStringA("bridge","TestPath","",tp,sizeof tp,p); _strlwr(tp);
       MultiByteToWideChar(CP_ACP,0,tp,-1,g_testpath,64); } }
 
-#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.4 (0.15, 2026-12-15)"
+#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.5 (0.16, 2026-12-21)"
 __declspec(dllexport) const char * __cdecl TactriFreeBridgeVersion(void){ return BRIDGE_VERSION; }
 
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD r, LPVOID rs){ (void)rs;

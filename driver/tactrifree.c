@@ -1,4 +1,4 @@
-/* tactrifree 1.4 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.5 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.4"
+#define PRODUCT     "TactriFree driver 1.5"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -116,9 +116,10 @@ static void log_writer_start(void){
             if(g_lqthr){ EnterCriticalSection(&g_loglock); g_lqon=1; LeaveCriticalSection(&g_loglock); }
             else if(me) FreeLibrary(me); } }
     LeaveCriticalSection(&g_lqctl); }
+static int any_ready(void);
 static void log_writer_stop(void){
     EnterCriticalSection(&g_lqctl);
-    if(g_lqthr){
+    if(g_lqthr && !any_ready()){
         EnterCriticalSection(&g_loglock); g_lqon=0; LeaveCriticalSection(&g_loglock);
         InterlockedExchange(&g_lqstop,1); SetEvent(g_lqev);
         if(WaitForSingleObject(g_lqthr,5000)==WAIT_OBJECT_0){ CloseHandle(g_lqthr); g_lqthr=NULL; }
@@ -196,6 +197,8 @@ typedef struct Channel {
 
 typedef struct Device {
     int used; unsigned id;
+    volatile LONG ready;
+    HANDLE pwr; volatile LONG pwr_on, pwr_last;
     char path[512];
     HANDLE h;
     OVERLAPPED ov_r, ov_w;
@@ -234,6 +237,7 @@ typedef struct Device {
 } Device;
 
 static Device g_dev[8];
+static int any_ready(void){ for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].ready) return 1; return 0; }
 
 static volatile LONG g_next_chan = 3;
 
@@ -316,6 +320,9 @@ static int wu_load(void){
     if(wu.m) return 1;
     HMODULE m=NULL;
     if(!m) m=LoadLibraryExA("winusb.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!m && GetLastError()==ERROR_INVALID_PARAMETER){
+        char sp[MAX_PATH+16]; UINT n=GetSystemDirectoryA(sp,MAX_PATH);
+        if(n && n<MAX_PATH){ strcat(sp,"\\winusb.dll"); m=LoadLibraryExA(sp,NULL,LOAD_WITH_ALTERED_SEARCH_PATH); } }
     if(!m){ dbg("winusb.dll not loadable (err %lu)",(unsigned long)GetLastError()); return 0; }
 #define WU_FN(f) if(!(*(FARPROC*)&wu.f=GetProcAddress(m,"WinUsb_" #f))){ dbg("winusb.dll lacks WinUsb_" #f); FreeLibrary(m); memset(&wu,0,sizeof wu); return 0; }
     WU_FN(Initialize) WU_FN(Free) WU_FN(GetAssociatedInterface) WU_FN(QueryInterfaceSettings) WU_FN(QueryPipe)
@@ -373,7 +380,26 @@ static int wu_read(Device *d, unsigned char *buf, DWORD n, DWORD ms){
 }
 
 static DWORD write_budget_ms(DWORD n){ return 2000 + n*10*1000/1200; }
+
+#define PWR_HOLD_MS 60000
+static void pwr_touch(Device *d){
+    if(!d->pwr) return;
+    InterlockedExchange(&d->pwr_last,(LONG)GetTickCount());
+    if(!InterlockedExchange(&d->pwr_on,1)) PowerSetRequest(d->pwr,PowerRequestSystemRequired);
+}
+static void pwr_check(Device *d, int drop){
+    if(!d->pwr || !d->pwr_on) return;
+    DWORD last=(DWORD)d->pwr_last;
+    if((drop || GetTickCount()-last>PWR_HOLD_MS) && InterlockedExchange(&d->pwr_on,0)) PowerClearRequest(d->pwr,PowerRequestSystemRequired);
+}
+static void pwr_create(Device *d){
+    static wchar_t why[]=L"TactriFree: OpenPort 2.0 cable in use";
+    REASON_CONTEXT rc; memset(&rc,0,sizeof rc);
+    rc.Version=POWER_REQUEST_CONTEXT_VERSION; rc.Flags=POWER_REQUEST_CONTEXT_SIMPLE_STRING; rc.Reason.SimpleReasonString=why;
+    HANDLE h=PowerCreateRequest(&rc); d->pwr = h==INVALID_HANDLE_VALUE ? NULL : h;
+}
 static int dev_write(Device *d, const void *buf, DWORD n){
+    pwr_touch(d);
     if(!t_quiet){ char pv[220]; fmt_bytes((const unsigned char*)buf,(int)n,pv,sizeof pv); dbg("TX[%lu]: %s",(unsigned long)n,pv); }
 
     EnterCriticalSection(&d->wlock);
@@ -643,6 +669,7 @@ static void reader_feed(Device *d, const unsigned char *buf, int got){
 static DWORD WINAPI reader_thread(void *arg){
     Device *d=(Device*)arg; unsigned char buf[2048];
     while(InterlockedCompareExchange(&d->run,1,1)){
+        pwr_check(d,0);
         if(d->gone){ Sleep(50); continue; }
         int got = dev_read(d, buf, sizeof buf, 200);
         if(got<0){ if(d->run && !d->closing) Sleep(5); continue; }
@@ -695,7 +722,11 @@ static int open_port(Device *d){
 
     d->h = CreateFileW(wpath, GENERIC_READ|GENERIC_WRITE, 0,
                        NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-    if(d->h==INVALID_HANDLE_VALUE){ d->h=NULL; return 0; }
+    if(d->h==INVALID_HANDLE_VALUE){
+        DWORD e=GetLastError(); d->h=NULL;
+        dbg("Open: the cable is plugged in but cannot be opened (error %lu)%s", (unsigned long)e,
+            (e==ERROR_ACCESS_DENIED || e==ERROR_SHARING_VIOLATION) ? ": another program is using it" : "");
+        return 0; }
     d->ov_r.hEvent=CreateEvent(NULL,TRUE,FALSE,NULL);
     d->ov_w.hEvent=CreateEvent(NULL,TRUE,FALSE,NULL);
     if(d->winusb && !wu_open(d)) return 0;
@@ -859,6 +890,7 @@ static int probe_bootloader(Device *d){
 #define API __declspec(dllexport) long __stdcall
 
 static void teardown(Device *d){
+    InterlockedExchange(&d->ready,0); pwr_check(d,1);
     InterlockedExchange(&d->run,0); InterlockedExchange(&d->closing,1);
     if(d->wuio){ wu.AbortPipe(d->wuio,d->pin); wu.AbortPipe(d->wuio,d->pout); }
     if(d->h) CancelIoEx(d->h,NULL);
@@ -888,6 +920,7 @@ static void teardown(Device *d){
     d->wuio=NULL;
     if(d->h){ CloseHandle(d->h); d->h=NULL; }
     if(d->ov_r.hEvent)CloseHandle(d->ov_r.hEvent); if(d->ov_w.hEvent)CloseHandle(d->ov_w.hEvent);
+    { HANDLE p=d->pwr; d->pwr=NULL; if(p) CloseHandle(p); }
     { Reply*p=d->replies; while(p){Reply*n2=p->next;free(p);p=n2;} d->replies=NULL; }
     for(int q=0;q<10;q++) clear_q(d,q);
     d->used=0;
@@ -902,6 +935,21 @@ static void fw_from_identity(Device *d, const char *line){
 
     p+=sizeof pfx-1; int n=0; while(p[n] && p[n]!='\r' && p[n]!='\n' && p[n]!=' ' && n<(int)sizeof d->fw-1) n++;
     memcpy(d->fw,p,n); d->fw[n]=0;
+}
+
+static void timer_optout(int on){
+    typedef struct { ULONG Version, ControlMask, StateMask; } PPT;
+    typedef BOOL (WINAPI *PPI)(HANDLE,int,LPVOID,DWORD);
+    static int users, ours; HMODULE k=GetModuleHandleA("kernel32.dll");
+    PPI get=k?(PPI)(void*)GetProcAddress(k,"GetProcessInformation"):NULL, set=k?(PPI)(void*)GetProcAddress(k,"SetProcessInformation"):NULL;
+    EnterCriticalSection(&g_lock);
+    int act = on ? users++==0 : (users>0 && --users==0);
+    if(act && get && set){
+        PPT t; memset(&t,0,sizeof t); t.Version=1;
+        if(!get(GetCurrentProcess(),4,&t,sizeof t)){ memset(&t,0,sizeof t); t.Version=1; }
+        if(on && !(t.ControlMask&4)){ t.ControlMask|=4; t.StateMask&=~4u; ours=set(GetCurrentProcess(),4,&t,sizeof t)!=0; }
+        else if(!on && ours){ t.ControlMask&=~4u; t.StateMask&=~4u; set(GetCurrentProcess(),4,&t,sizeof t); ours=0; } }
+    LeaveCriticalSection(&g_lock);
 }
 static long impl_Open(const void *pName, unsigned long *pDeviceID){
     (void)pName;
@@ -929,6 +977,7 @@ static long impl_Open(const void *pName, unsigned long *pDeviceID){
     InitializeCriticalSection(&d->rlock);
     InitializeCriticalSection(&d->qlock); InitializeConditionVariable(&d->qcv); InitializeConditionVariable(&d->rcv); InitializeCriticalSection(&d->wlock);
     d->csinit=1;
+    pwr_create(d);
     if(!open_port(d)){ teardown(d); spec(8,"no devices available"); return ERR_DEVICE_NOT_CONNECTED; }
     d->run=1; d->thread=start_reader(d);
 
@@ -945,13 +994,14 @@ static long impl_Open(const void *pName, unsigned long *pDeviceID){
 
     if(pDeviceID) *pDeviceID=d->id;
     dbg("PassThruOpen OK: app=%s dev=%u path=%s transport=%s", g_app, d->id, d->path, d->winusb?"WinUSB":"vendor driver");
-    log_writer_start();
+    InterlockedExchange(&d->ready,1);
+    log_writer_start(); timer_optout(1);
     timeBeginPeriod(1);
     return STATUS_NOERROR;
 }
-static Device* dev_by_id(unsigned id){ for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].id==id) return &g_dev[i]; return NULL; }
+static Device* dev_by_id(unsigned id){ for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].ready && g_dev[i].id==id) return &g_dev[i]; return NULL; }
 static Channel* chan_by_id(unsigned cid, Device **pd){
-    for(int i=0;i<8;i++) if(g_dev[i].used==1)
+    for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].ready)
         for(int c=0;c<MAX_CHANS;c++) if(g_dev[i].chans[c].used && g_dev[i].chans[c].id==cid){ if(pd)*pd=&g_dev[i]; return &g_dev[i].chans[c]; }
     return NULL;
 }
@@ -968,8 +1018,8 @@ static long impl_Close(unsigned long DeviceID){
     unsigned zs=next_seq(d); char cmd[32]; int n=snprintf(cmd,sizeof cmd,"atz %u\r\n", zs);
     Reply*r=NULL; long rc=cmd_wait(d,cmd,n,zs,500,&r); if(r)free(r);
     teardown(d);
-    timeEndPeriod(1);
-    { int any=0; for(int i=0;i<8;i++) if(g_dev[i].used==1) any=1; if(!any) log_writer_stop(); }
+    timeEndPeriod(1); timer_optout(0);
+    log_writer_stop();
     return rc;
 }
 static long impl_Connect(unsigned long DeviceID, unsigned long ProtocolID, unsigned long Flags,
@@ -1161,7 +1211,7 @@ static long impl_Ioctl(unsigned long ChannelID, unsigned long IoctlID, const voi
       case TX_IOCTL_APP_SERVICE: case READ_VBATT: case READ_PROG_VOLTAGE: case TX_IOCTL_SET_DEV_DEBUG_FLAGS:
           if(ChannelID==0){
 
-              for(int i=0;i<8;i++) if(g_dev[i].used==1) return dev_ioctl(&g_dev[i],IoctlID,pInput,pOutput);
+              for(int i=0;i<8;i++) if(g_dev[i].used==1 && g_dev[i].ready) return dev_ioctl(&g_dev[i],IoctlID,pInput,pOutput);
               spec(8,"no device connected"); return ERR_DEVICE_NOT_CONNECTED; }
           d=dev_by_id(ChannelID);
           if(!d){ ch=chan_by_id(ChannelID,&d); if(!ch) return bad_chan(); }
@@ -1197,7 +1247,7 @@ static long impl_WriteMsgs(unsigned long ChannelID, const void *pMsg, unsigned l
     double t0=now_ms(); long rc=0; unsigned long sent=0;
     for(unsigned i=0;i<*pNumMsgs;i++){
         long tmo=(long)Timeout;
-        if(Timeout && i){ tmo=(long)Timeout-(long)(now_ms()-t0); if(tmo<0){ set_err("WriteMsgs timeout"); rc=ERR_TIMEOUT; break; } }
+        if(Timeout && i){ tmo=(long)Timeout-(long)(now_ms()-t0); if(tmo<=0){ set_err("WriteMsgs timeout"); rc=ERR_TIMEOUT; break; } }
         const PASSTHRU_MSG *mm=&m[i];
         unsigned ep=eff_proto(ch, mm->ProtocolID);
         if(!ep){ set_err("WriteMsgs: msg ProtocolID mismatches channel"); rc=ERR_INVALID_PROTOCOL_ID; break; }
