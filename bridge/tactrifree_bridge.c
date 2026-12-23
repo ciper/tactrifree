@@ -1,4 +1,4 @@
-/* tactrifree 1.5 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.6 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #if !defined(_M_IX86)
 #error the EcuFlash bridge is 32-bit x86 only (EcuFlash is a 32-bit program; the hooks are x86 code)
@@ -102,6 +102,8 @@ typedef struct Br {
     unsigned long long rxbytes, txbytes; unsigned long nreads, nwrites, nblocked;
     unsigned char pl[8]; int pllen;
     unsigned long att_left;
+    unsigned char hold[512]; ULONG holdn;
+    unsigned long lic_left;
 
     unsigned char ob[640]; int oblen; unsigned long oskip;
     int oseg_mid, ok_frames; unsigned long ok_bytes;
@@ -406,90 +408,131 @@ static int blocked_one(const char *c, char *why){
 
 static unsigned long att_short(const unsigned char *d, ULONG n){
     ULONG i=0; while(i<n && (d[i]=='\r'||d[i]=='\n')) i++;
-    if(n-i<5 || d[i]!='a' || d[i+1]!='t' || d[i+2]!='t') return 0;
+    if(n-i<5 || d[i]!='a' || d[i+1]!='t' || (d[i+2]!='t' && d[i+2]!='p')) return 0;
     ULONG e=i; while(e<n && e<i+64 && d[e]!='\n') e++;
     if(e>=n || d[e]!='\n') return 0;
-    ULONG k=i+3; while(k<e && d[k]>='0' && d[k]<='9') k++; while(k<e && d[k]==' ') k++;
+    ULONG k=i+3; if(d[i+2]=='p') while(k<e && d[k]==' ') k++;
+    while(k<e && d[k]>='0' && d[k]<='9') k++; while(k<e && d[k]==' ') k++;
     unsigned long ds=0; int dig=0; while(k<e && d[k]>='0' && d[k]<='9' && dig<6){ ds=ds*10+(unsigned long)(d[k]-'0'); k++; dig++; }
     if(!dig || ds>4128) return 0;
     ULONG carried=n-(e+1); return ds>carried ? ds-carried : 0; }
 
-static int lic_update(const unsigned char *d, ULONG n, unsigned *seq){
-    ULONG i=0; while(i<n && (d[i]=='\r'||d[i]=='\n'||d[i]==' ')) i++;
-    if(n-i<8 || d[i]!='a' || d[i+1]!='t' || d[i+2]!='p') return 0;
-    ULONG e=i; while(e<n && e<i+48 && d[e]!='\n') e++;
-    if(e>=n || d[e]!='\n') return 0;
-    unsigned long f[3]={0,0,0}; int nf=0; ULONG k=i+3;
-    while(k<e && nf<3){ while(k<e && d[k]==' ') k++; if(k>=e || d[k]<'0' || d[k]>'9') break;
-        unsigned long v=0; while(k<e && d[k]>='0' && d[k]<='9'){ v=v*10+(unsigned long)(d[k]-'0'); k++; } f[nf++]=v; }
-    if(nf<3 || f[0]!=4 || f[1]<2) return 0;
-    if(e+2>=n) return 0;
-    if(d[e+1]!=0x0A || d[e+2]!=0x00) return 0;
-    *seq=(unsigned)f[2]; return 1; }
+static int lic_check(const unsigned char *d, ULONG n, unsigned *seq, unsigned long *left){
+    static const char w[]="atp"; ULONG k; unsigned long f[3]={0,0,0};
+    for(k=0;k<3;k++){ if(k>=n) return 2; if(tolower(d[k])!=w[k]) return 0; }
+    for(int j=0;j<3;j++){
+        while(k<n && (d[k]==' '||d[k]=='\t')) k++;
+        if(k>=n) return 2;
+        if(d[k]<'0' || d[k]>'9') return 0;
+        while(k<n && d[k]>='0' && d[k]<='9'){ if(f[j]<1000000) f[j]=f[j]*10+(unsigned long)(d[k]-'0'); k++; }
+        if(k>=n) return (j==0 && f[0]!=4 && f[0]!=0) ? 0 : 2;
+        if((j==0 && f[0]!=4) || (j==1 && f[1]<2)) return 0; }
+    while(k<n && d[k]!='\n') k++;
+    if(k>=n) return 2;
+    k++;
+    if(k<n && d[k]!=0x0A) return 0;
+    if(k+1<n && d[k+1]!=0x00) return 0;
+    if(k+1>=n) return 2;
+    *seq=(unsigned)f[2]; *left = f[1]>n-k ? f[1]-(n-k) : 0; return 1; }
 
-static int scan_write_ex(const unsigned char *d, ULONG n, char *why, unsigned long *att_left, int *stopped){
-    ULONG i=0; *att_left=0; *stopped=0;
+static int scan_write_ex(const unsigned char *d, ULONG n, char *why, unsigned long *att_left, int *stopped, unsigned *lseq, unsigned long *lic_left){
+    ULONG i=0; *att_left=0; *stopped=0; *lic_left=0;
     for(int line=0; line<64; line++){
         while(i<n && (d[i]=='\r'||d[i]=='\n'||d[i]==' '||d[i]=='\t')) i++;
         if(i>=n) return 0;
         char c[8]={0}; for(int k=0;k<6 && i+k<n;k++) c[k]=(char)tolower(d[i+k]);
         if(blocked_one(c,why)) return 1;
+        if(g_blocklic && c[0]=='a'){ int r=lic_check(d+i,n-i,lseq,lic_left); if(r) return r+1; }
 
         { ULONG e=i; while(e<n && d[e]!='\n') e++; if(e>=n && n-i<8) return 0; }
         if(c[0]=='a' && c[1]=='t'){
-            if(c[2]=='t'){ *att_left=att_short(d+i,n-i); *stopped=1; return 0; }
-            if(c[2]=='f'||c[2]=='m'||c[2]=='y'||c[2]=='p'){ *stopped=1; return 0; } }
+            if(c[2]=='t'||c[2]=='p'){ *att_left=att_short(d+i,n-i); *stopped=1; return 0; }
+            if(c[2]=='f'||c[2]=='m'||c[2]=='y'){ *stopped=1; return 0; } }
         else if(!(c[0]=='t' && c[1]=='b')){ *stopped=1; return 0; }
         while(i<n && d[i]!='\n') i++; }
     *stopped=1; return 0; }
-static int scan_write(const unsigned char *d, ULONG n, char *why, unsigned long *att_left){
-    int stopped; return scan_write_ex(d,n,why,att_left,&stopped); }
+
+static int cmd_start(const unsigned char *d, ULONG n){
+    ULONG i=0; while(i<n && (d[i]=='\r'||d[i]==' '||d[i]=='\t')) i++; if(i>=n) return 0;
+    int c=tolower(d[i]); return c=='a' || c=='t' || (g_testblock[0] && c==g_testblock[0]); }
+
+static int raw_send(Br *b,const void *d,ULONG n){
+    if(b->winusb) return wu_send(b,d,n);
+    IOSB io; LARGE_INTEGER off; off.QuadPart=0; io.Status=ST_PENDING; io.Information=0; ResetEvent(b->ovw.hEvent);
+    NTSTATUS st=oWrite(b->h,b->ovw.hEvent,NULL,NULL,&io,(PVOID)d,n,&off,NULL);
+    if(st==ST_PENDING){
+        if(WaitForSingleObject(b->ovw.hEvent,2000+n*10*1000/1200)!=WAIT_OBJECT_0){
+            IOSB c; oCancelEx(b->h,&io,&c); WaitForSingleObject(b->ovw.hEvent,INFINITE); logf_("write timeout on the vendor driver"); return -2; }
+        st=io.Status; }
+    if(st<0){ logf_("write status 0x%08lX on the vendor driver",(unsigned long)st); return -1; }
+    return (int)io.Information; }
 static NTSTATUS NTAPI hWrite(HANDLE h,HANDLE ev,PVOID apc,PVOID ctx,IOSB *io,PVOID buf,ULONG len,PLARGE_INTEGER off,PULONG key){
     Br *b=guarded()?NULL:enter_br(h); if(!b) return oWrite(h,ev,apc,ctx,io,buf,len,off,key);
     ev=(HANDLE)((ULONG_PTR)ev & ~(ULONG_PTR)1);
-    const unsigned char *d=(const unsigned char*)buf; char why[64]; char pv[200];
+    const unsigned char *d=(const unsigned char*)buf; char why[64]=""; char pv[200];
+    const ULONG olen=len;
+    unsigned char *own=NULL; NTSTATUS ret=ST_SUCCESS; unsigned lseq=0;
     ULONG cont=0;
-    EnterCriticalSection(&b->wcs);
-    if(b->att_left){ cont = len<b->att_left ? len : (ULONG)b->att_left; b->att_left-=cont;
-        logf_("write continues att data: %lu B (%lu still to come)", (unsigned long)cont, b->att_left); }
     int blk=0;
+    EnterCriticalSection(&b->wcs);
+    if(b->lic_left){
+        ULONG k = len<b->lic_left ? len : (ULONG)b->lic_left; b->lic_left-=k; d+=k; len-=k;
+        logf_("*** BLOCKED (cable licence update, continued, %lu B; %lu still to come)",(unsigned long)k,b->lic_left);
+        if(!len){ LeaveCriticalSection(&b->wcs); goto done; } }
+    if(b->holdn){
+        own=(unsigned char*)HeapAlloc(GetProcessHeap(),0,(SIZE_T)b->holdn+len);
+        if(!own){ LeaveCriticalSection(&b->wcs); leave_br(b); return (NTSTATUS)0xC000009AL; }
+        memcpy(own,b->hold,b->holdn); memcpy(own+b->holdn,d,len); d=own; len+=b->holdn; b->holdn=0; }
+    if(b->att_left){ cont = len<b->att_left ? len : (ULONG)b->att_left; b->att_left-=cont;
+        logf_("write continues command data: %lu B (%lu still to come)", (unsigned long)cont, b->att_left); }
     if(cont<len){
 
         const unsigned char *sd=d+cont; ULONG sn=len-cont; unsigned char *tmp=NULL; int stopped=0;
         if(b->pllen && (tmp=(unsigned char*)HeapAlloc(GetProcessHeap(),0,(SIZE_T)b->pllen+sn))!=NULL){
             memcpy(tmp,b->pl,(size_t)b->pllen); memcpy(tmp+b->pllen,sd,sn); sd=tmp; sn+=(ULONG)b->pllen; }
-        blk = scan_write_ex(sd,sn,why,&b->att_left,&stopped);
-        b->pllen=0;
+        blk = scan_write_ex(sd,sn,why,&b->att_left,&stopped,&lseq,&b->lic_left);
+        if(blk==3){
+            if(len-cont<=sizeof b->hold){ b->holdn=len-cont; memcpy(b->hold,d+cont,b->holdn); }
+            else { blk=1; strcpy(why,"unfinished command, too long to check"); } }
+        if(blk!=3) b->pllen=0;
         if(!blk && !stopped){ ULONG s0=sn; while(s0>0 && sd[s0-1]!='\n') s0--;
-            if(sn-s0>0 && sn-s0<sizeof b->pl){ memcpy(b->pl,sd+s0,sn-s0); b->pllen=(int)(sn-s0); } }
+            if(sn-s0>0 && sn-s0<sizeof b->pl && cmd_start(sd+s0,sn-s0)){ memcpy(b->pl,sd+s0,sn-s0); b->pllen=(int)(sn-s0); } }
         if(tmp) HeapFree(GetProcessHeap(),0,tmp); }
     LeaveCriticalSection(&b->wcs);
-    unsigned lseq=0;
-    if(!blk && g_blocklic && cont==0 && lic_update(d,len,&lseq)){
+    if((blk!=1 || cont) && (!init_session(b) || b->gone)){ ret=ST_NOT_CONNECTED; goto done; }
+    if(blk && cont){
+        guard(1); EnterCriticalSection(&b->wcs); int w=raw_send(b,d,cont); LeaveCriticalSection(&b->wcs); guard(0);
+        if(w<0){ if(w==-1) InterlockedExchange(&b->gone,1); ret = w==-2?(NTSTATUS)0xC00000B5L:ST_NOT_CONNECTED; goto done; } }
+    if(blk==3){ logf_("unfinished command held until the next write: %lu B",(unsigned long)(len-cont)); goto done; }
+    if(blk==2){
         b->nblocked++;
         logf_("*** BLOCKED (cable licence update, APP_SERVICE 4 sub-command 10, %lu B): not sent to the cable; EcuFlash gets \"are 7 %u\"",
-              (unsigned long)len,lseq);
-        if(!init_session(b) || b->gone){ set_io(io,ST_NOT_CONNECTED,0); if(ev) SetEvent(ev); leave_br(b); return ST_NOT_CONNECTED; }
-        set_io(io,ST_SUCCESS,len); if(ev) SetEvent(ev);
+              (unsigned long)(len-cont),lseq);
+        set_io(io,ST_SUCCESS,olen); if(ev) SetEvent(ev);
         char rep[32]; int rn=_snprintf(rep,sizeof rep,"are 7 %u\r\n",lseq);
         EnterCriticalSection(&b->cs); ring_put(b,(unsigned char*)rep,rn); serve(b); LeaveCriticalSection(&b->cs);
+        if(own) HeapFree(GetProcessHeap(),0,own);
         leave_br(b); return ST_SUCCESS; }
-    if(blk){ fmt_bytes(d,(int)len,pv,sizeof pv); b->nblocked++;
+    if(blk){ fmt_bytes(d+cont,(int)(len-cont),pv,sizeof pv); b->nblocked++;
         logf_("*** BLOCKED (%s)%s: %s - not sent to the cable; reported as written",why,b->boot?" [cable in bootloader]":"",pv);
-        set_io(io,ST_SUCCESS,len); if(ev) SetEvent(ev); leave_br(b); return ST_SUCCESS; }
-    if(!init_session(b) || b->gone){ set_io(io,ST_NOT_CONNECTED,0); if(ev) SetEvent(ev); leave_br(b); return ST_NOT_CONNECTED; }
+        goto done; }
     for(ULONG i=cont;i+3<=len && i<cont+12;i++) if(d[i]=='a'&&d[i+1]=='t'&&d[i+2]=='i'&&(i+3==len||d[i+3]=='\r'||d[i+3]=='\n')){
         EnterCriticalSection(&b->cs); b->armed=1; b->armed_at=GetTickCount(); b->linelen=0; LeaveCriticalSection(&b->cs); break; }
     b->nwrites++; b->txbytes+=len; guard(1); pwr_touch(b); guard(0);
     if(g_trace && cont<len) fmt_bytes(d+cont,(int)(len-cont),pv,sizeof pv);
-    if(!b->winusb){ NTSTATUS st=oWrite(h,ev,apc,ctx,io,buf,len,off,key);
+    int same = d==(const unsigned char*)buf && len==olen;
+    if(!b->winusb && same){ NTSTATUS st=oWrite(h,ev,apc,ctx,io,buf,len,off,key);
         if(g_trace && cont<len){ guard(1); if(tr_ok(b)) logf_("TX[%lu]: %s",(unsigned long)(len-cont),pv); guard(0); }
         leave_br(b); return st; }
-    guard(1); EnterCriticalSection(&b->wcs); int w=wu_send(b,buf,len); LeaveCriticalSection(&b->wcs);
+    guard(1); EnterCriticalSection(&b->wcs); int w=raw_send(b,d,len); LeaveCriticalSection(&b->wcs);
     if(g_trace && cont<len && tr_ok(b)) logf_("TX[%lu]: %s",(unsigned long)(len-cont),pv);
     guard(0);
-    if(w<0){ if(w==-1) InterlockedExchange(&b->gone,1); NTSTATUS es = w==-2?(NTSTATUS)0xC00000B5L:ST_NOT_CONNECTED; set_io(io,es,0); if(ev) SetEvent(ev); leave_br(b); return es; }
-    set_io(io,ST_SUCCESS,(ULONG)w); if(ev) SetEvent(ev); leave_br(b); return ST_SUCCESS; }
+    if(w<0){ if(w==-1) InterlockedExchange(&b->gone,1); ret = w==-2?(NTSTATUS)0xC00000B5L:ST_NOT_CONNECTED; goto done; }
+    set_io(io,ST_SUCCESS,same?(ULONG)w:olen); if(ev) SetEvent(ev); if(own) HeapFree(GetProcessHeap(),0,own);
+    leave_br(b); return ST_SUCCESS;
+done:
+    set_io(io,ret,ret==ST_SUCCESS?olen:0); if(ev) SetEvent(ev); if(own) HeapFree(GetProcessHeap(),0,own);
+    leave_br(b); return ret; }
 static void cancel_reads(Br *b){ EnterCriticalSection(&b->cs); fail_all(b,ST_CANCELLED); LeaveCriticalSection(&b->cs); }
 static NTSTATUS NTAPI hCancel(HANDLE h,IOSB *io){
     Br *b=guarded()?NULL:enter_br(h); if(!b) return oCancel(h,io);
@@ -581,7 +624,9 @@ static int install(void){
     return ok; }
 
 static void read_ini(HINSTANCE hi){
-    char p[MAX_PATH]; GetModuleFileNameA(hi,p,MAX_PATH); char *s=strrchr(p,'\\'); if(!s) return; strcpy(s+1,"tactrifree-bridge.ini");
+    static const char ini[]="tactrifree-bridge.ini"; char p[MAX_PATH]; DWORD pn=GetModuleFileNameA(hi,p,MAX_PATH); if(!pn || pn>=MAX_PATH) return;
+    char *s=strrchr(p,'\\'); if(!s || (size_t)(s+1-p)+sizeof ini>sizeof p) return;
+    memcpy(s+1,ini,sizeof ini);
     char v[32]; GetPrivateProfileStringA("bridge","FirmwareVersion",g_fakefw,v,sizeof v,p);
     if(strlen(v)>=5 && strlen(v)<15) strcpy(g_fakefw,v);
     g_block=GetPrivateProfileIntA("bridge","BlockFirmware",1,p)!=0;
@@ -592,7 +637,7 @@ static void read_ini(HINSTANCE hi){
     { char tp[64]; GetPrivateProfileStringA("bridge","TestPath","",tp,sizeof tp,p); _strlwr(tp);
       MultiByteToWideChar(CP_ACP,0,tp,-1,g_testpath,64); } }
 
-#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.5 (0.16, 2026-12-21)"
+#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.6 (0.17, 2026-12-22)"
 __declspec(dllexport) const char * __cdecl TactriFreeBridgeVersion(void){ return BRIDGE_VERSION; }
 
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD r, LPVOID rs){ (void)rs;

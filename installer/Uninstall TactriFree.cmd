@@ -8,7 +8,9 @@ if not exist "%~dp0TactriFree-Setup.ps1" goto nosetup
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 >>"%LOG%" echo %date% %time% asking for administrator permission
-"%PS%" -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -Verb RunAs -FilePath '%PS%' -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"%~dp0TactriFree-Setup.ps1\" -Uninstall'"
+rem the path is handed over in a variable: characters like ' and & in the folder name are then only text
+set "TF_SETUP=%~dp0TactriFree-Setup.ps1"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -Command "$q=[string][char]34; Start-Process -Verb RunAs -FilePath $env:PS -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File ' + $q + $env:TF_SETUP + $q + ' -Uninstall')"
 if errorlevel 1 goto noadmin
 >>"%LOG%" echo %date% %time% administrator uninstall window started
 exit /b 0

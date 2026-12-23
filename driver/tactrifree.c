@@ -1,4 +1,4 @@
-/* tactrifree 1.5 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.6 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.5"
+#define PRODUCT     "TactriFree driver 1.6"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -1237,12 +1237,13 @@ static unsigned eff_proto(const Channel *ch, unsigned long msgproto){
 }
 
 static long impl_WriteMsgs(unsigned long ChannelID, const void *pMsg, unsigned long *pNumMsgs, unsigned long Timeout){
-    Device *d=NULL; Channel *ch=chan_by_id(ChannelID,&d); if(!ch) return bad_chan();
+
+    Device *d=NULL; Channel *ch=chan_by_id(ChannelID,&d); if(!ch){ if(pNumMsgs) *pNumMsgs=0; return bad_chan(); }
     const PASSTHRU_MSG *m=(const PASSTHRU_MSG*)pMsg;
     int quiet = m && pNumMsgs && *pNumMsgs && m[0].ProtocolID==5 && !can_log_ok(d);
     if(!quiet) dbg("WriteMsgs chan=%lu n=%lu tmo=%lu", ChannelID, pNumMsgs?(unsigned long)*pNumMsgs:0UL, (unsigned long)Timeout);
 
-    if(!m || !pNumMsgs){ set_err("WriteMsgs: NULL message or count"); return ERR_NULL_PARAMETER; }
+    if(!m || !pNumMsgs){ if(pNumMsgs) *pNumMsgs=0; set_err("WriteMsgs: NULL message or count"); return ERR_NULL_PARAMETER; }
 
     double t0=now_ms(); long rc=0; unsigned long sent=0;
     for(unsigned i=0;i<*pNumMsgs;i++){
@@ -1275,7 +1276,7 @@ static long impl_WriteMsgs(unsigned long ChannelID, const void *pMsg, unsigned l
 }
 static long impl_ReadMsgs(unsigned long ChannelID, void *pMsg, unsigned long *pNumMsgs, unsigned long Timeout){
     if(!pNumMsgs || *pNumMsgs==0){ spec(7,"zero message buffer count provided for read"); return ERR_FAILED; }
-    Device *d=NULL; Channel *ch=chan_by_id(ChannelID,&d); if(!ch) return bad_chan();
+    Device *d=NULL; Channel *ch=chan_by_id(ChannelID,&d); if(!ch){ *pNumMsgs=0; return bad_chan(); }
 
     int qs[2]={ (int)ch->internal, 5 }; int nq = (ch->internal==6) ? 2 : 1;
     PASSTHRU_MSG *out=(PASSTHRU_MSG*)pMsg; unsigned long want=*pNumMsgs, n=0; double t0=now_ms(); int nullbuf=0;
@@ -1300,7 +1301,7 @@ static long impl_ReadMsgs(unsigned long ChannelID, void *pMsg, unsigned long *pN
         }
     }
     LeaveCriticalSection(&d->qlock);
-    if(nullbuf){ set_err("ReadMsgs: NULL message buffer"); return ERR_NULL_PARAMETER; }
+    if(nullbuf){ *pNumMsgs=0; set_err("ReadMsgs: NULL message buffer"); return ERR_NULL_PARAMETER; }
     *pNumMsgs=n;
     if(n && (out[0].ProtocolID!=5 || can_log_ok(d))) dbg("ReadMsgs chan=%lu got=%lu (first proto=%lu size=%lu)", ChannelID, n,
               (unsigned long)out[0].ProtocolID, (unsigned long)out[0].DataSize);
