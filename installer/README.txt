@@ -1,1 +1,1 @@
-tactrifree 1.6
+tactrifree 1.7

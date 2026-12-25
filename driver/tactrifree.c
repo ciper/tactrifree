@@ -1,4 +1,4 @@
-/* tactrifree 1.6 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.7 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #include <setupapi.h>
 #include <winusb.h>
@@ -14,7 +14,7 @@
 static const GUID OP2_IFACE = {0x6D1781B7,0xC987,0x4F6C,{0x8D,0x4F,0x1E,0xFC,0x09,0x8B,0xEA,0x67}};
 #endif
 
-#define PRODUCT     "TactriFree driver 1.6"
+#define PRODUCT     "TactriFree driver 1.7"
 #define DLL_REPORT  "1.02.5000"
 #define API_REPORT  "04.04"
 
@@ -26,7 +26,7 @@ static long g_lastcode = 0;
 static int  g_init = 0;
 static DWORD g_dbgflags = 0;
 
-#define OP20_LOG_NAME "tactrifree-debug.log"
+#define OP20_LOG_NAME L"tactrifree-debug.log"
 static CRITICAL_SECTION g_loglock; static int g_loginit = 0;
 
 static CRITICAL_SECTION g_logfilelock, g_lqctl;
@@ -47,12 +47,23 @@ static long log_max(void){
 }
 
 static DWORD g_logfail, g_rotfail;
+
+static wchar_t g_logpath[400];
+static FILE *log_fopen(void){
+    for(int k=0;k<3;k++){
+        wchar_t d[300]; DWORD n; const wchar_t *sub=L"\\";
+        if(k==0) n=GetEnvironmentVariableW(L"TACTRIFREE_LOG_DIR",d,280);
+        else if(k==1){ n=GetEnvironmentVariableW(L"ProgramW6432",d,280); if(!n) n=GetEnvironmentVariableW(L"ProgramFiles",d,280);
+                       sub=L"\\TactriFree\\logs\\"; }
+        else { n=GetTempPathW(280,d); sub=L""; }
+        if(!n || n>=280) continue;
+        _snwprintf(g_logpath,sizeof g_logpath/sizeof g_logpath[0]-1,L"%s%s%s",d,sub,OP20_LOG_NAME);
+        FILE *f=_wfopen(g_logpath,L"ab"); if(f) return f; }
+    return NULL; }
 static void log_open_locked(void){
     if(g_logf) return;
     if(g_logfail && GetTickCount()-g_logfail<30000) return;
-    char t[260]; if(!GetTempPathA(sizeof t,t)) return;
-    char path[300]; _snprintf(path,sizeof path,"%s%s",t,OP20_LOG_NAME); path[sizeof path-1]=0;
-    g_logf=fopen(path,"ab");
+    g_logf=log_fopen();
     if(g_logf){ fseek(g_logf,0,SEEK_END); g_logbytes=ftell(g_logf); g_logfail=0; } else g_logfail=GetTickCount()|1;
 }
 
@@ -72,10 +83,8 @@ static void log_file_write_locked(const char *line, int ln){
         fwrite(line,1,(size_t)ln,g_logf); fflush(g_logf); g_logbytes+=ln;
         if(g_logbytes>log_max() && (!g_rotfail || GetTickCount()-g_rotfail>60000)){
             fclose(g_logf); g_logf=NULL; g_logbytes=0;
-            char t[260]; if(GetTempPathA(sizeof t,t)){ char path[300],oldp[320];
-                _snprintf(path,sizeof path,"%s%s",t,OP20_LOG_NAME); path[sizeof path-1]=0;
-                _snprintf(oldp,sizeof oldp,"%s%s.old",t,OP20_LOG_NAME); oldp[sizeof oldp-1]=0;
-                g_rotfail = MoveFileExA(path,oldp,MOVEFILE_REPLACE_EXISTING) ? 0 : (GetTickCount()|1); }
+            wchar_t oldp[410]; wcscpy(oldp,g_logpath); wcscat(oldp,L".old");
+            g_rotfail = MoveFileExW(g_logpath,oldp,MOVEFILE_REPLACE_EXISTING) ? 0 : (GetTickCount()|1);
             log_open_locked();
         }
     }
@@ -205,7 +214,7 @@ typedef struct Device {
 
     int winusb; volatile LONG closing;
     WINUSB_INTERFACE_HANDLE wu0, wuassoc, wuio; UCHAR pin, pout; ULONG mps;
-    struct { OVERLAPPED ov; unsigned char b[512]; int pend; } rs[10]; int rnext; int wuerr;
+    struct { OVERLAPPED ov; unsigned char b[512]; int pend; } rs[10]; int rnext; int wuerr; DWORD wuerr_t;
     HANDLE thread; volatile LONG run;
     HMODULE selfref;
     volatile unsigned seqctr;
@@ -332,12 +341,20 @@ static int wu_load(void){
     wu.m=m; return 1;
 }
 
+#define WU_GRACE_MS 250
+static int hard_gone(DWORD e){ return e!=ERROR_GEN_FAILURE && removal_error(e); }
+static void wu_fail(Device *d, DWORD e){
+    DWORD now=GetTickCount(); if(!d->wuerr++) d->wuerr_t=now;
+    if(d->wuerr<=4) dbg("WinUSB: IN pipe error %lu (%d in a row)", (unsigned long)e, d->wuerr);
+    if(d->wuerr>3 && now-d->wuerr_t>=WU_GRACE_MS){ dbg("WinUSB: %d read errors in a row", d->wuerr); mark_gone(d,e); return; }
+    if(wu.ResetPipe) wu.ResetPipe(d->wuio, d->pin); }
+
 static int wu_issue(Device *d, int i){
     d->rs[i].pend=0; ResetEvent(d->rs[i].ov.hEvent);
     if(d->gone || d->closing) return 0;
     if(!wu.ReadPipe(d->wuio, d->pin, d->rs[i].b, d->mps, NULL, &d->rs[i].ov)){
         DWORD e=GetLastError();
-        if(e!=ERROR_IO_PENDING){ if(removal_error(e)) mark_gone(d,e); return 0; }
+        if(e!=ERROR_IO_PENDING){ if(hard_gone(e)) mark_gone(d,e); else wu_fail(d,e); return 0; }
     }
     d->rs[i].pend=1; return 1;
 }
@@ -358,18 +375,14 @@ static int wu_read(Device *d, unsigned char *buf, DWORD n, DWORD ms){
         BOOL ok=GetOverlappedResult(d->h, &d->rs[i].ov, &got, FALSE); d->rs[i].pend=0;
         if(!ok){
             DWORD e=GetLastError();
-            if(e!=ERROR_OPERATION_ABORTED && removal_error(e)){ mark_gone(d,e); return total?total:-1; }
             if(e!=ERROR_OPERATION_ABORTED){
-
-                dbg("WinUSB: IN pipe error %lu (%d in a row)", (unsigned long)e, d->wuerr+1);
-                if(++d->wuerr>3){ mark_gone(d,e); return total?total:-1; }
-                if(wu.ResetPipe) wu.ResetPipe(d->wuio, d->pin);
-            }
+                if(hard_gone(e)) mark_gone(d,e); else wu_fail(d,e);
+                if(d->gone) return total?total:-1; }
 
             wu_issue(d,i); d->rnext=(i+1)%WU_NREAD;
             return total?total:-1;
         }
-        d->wuerr=0;
+        if(d->wuerr){ if(d->wuerr>4) dbg("WinUSB: reads work again after %d errors", d->wuerr); d->wuerr=0; }
         if(got>n-(DWORD)total) got=n-(DWORD)total;
         memcpy(buf+total, d->rs[i].b, got); total+=(int)got;
         wu_issue(d,i); d->rnext=(i+1)%WU_NREAD;

@@ -1,4 +1,4 @@
-/* tactrifree 1.6 - SPDX-License-Identifier: GPL-3.0-or-later */
+/* tactrifree 1.7 - SPDX-License-Identifier: GPL-3.0-or-later */
 #include <windows.h>
 #if !defined(_M_IX86)
 #error the EcuFlash bridge is 32-bit x86 only (EcuFlash is a 32-bit program; the hooks are x86 code)
@@ -29,13 +29,24 @@ static int g_blocklic=1;
 static int g_blocknet=1; static volatile LONG g_netblocked;     static char g_testblock[16]="";
 static wchar_t g_testpath[64];
 
-static CRITICAL_SECTION g_loglk; static FILE *g_log; static char g_logpath[MAX_PATH]; static long g_logmax=8L<<20;
+static CRITICAL_SECTION g_loglk; static FILE *g_log; static wchar_t g_logpath[400]; static long g_logmax=8L<<20;
 static long g_logbytes;
 static LARGE_INTEGER g_qpf;
+
+static FILE *log_fopen(void){
+    for(int k=0;k<3;k++){
+        wchar_t d[300]; DWORD n; const wchar_t *sub=L"\\";
+        if(k==0) n=GetEnvironmentVariableW(L"TACTRIFREE_LOG_DIR",d,280);
+        else if(k==1){ n=GetEnvironmentVariableW(L"ProgramW6432",d,280); if(!n) n=GetEnvironmentVariableW(L"ProgramFiles",d,280);
+                       sub=L"\\TactriFree\\logs\\"; }
+        else { n=GetTempPathW(280,d); sub=L""; }
+        if(!n || n>=280) continue;
+        _snwprintf(g_logpath,sizeof g_logpath/sizeof g_logpath[0]-1,L"%s%stactrifree-bridge.log",d,sub);
+        FILE *f=_wfopen(g_logpath,L"ab"); if(f) return f; }
+    return NULL; }
 static void log_open(void){
-    char t[MAX_PATH]; GetTempPathA(MAX_PATH,t); _snprintf(g_logpath,MAX_PATH,"%stactrifree-bridge.log",t); g_logpath[MAX_PATH-1]=0;
     char e[16]; DWORD n=GetEnvironmentVariableA("TACTRIFREE_LOG_MB",e,sizeof e); if(n>0&&n<sizeof e){ long mb=atol(e); if(mb>=1&&mb<=1024) g_logmax=mb<<20; }
-    g_log=fopen(g_logpath,"ab"); if(g_log){ fseek(g_log,0,SEEK_END); g_logbytes=ftell(g_log); } }
+    g_log=log_fopen(); if(g_log){ fseek(g_log,0,SEEK_END); g_logbytes=ftell(g_log); } }
 static void logf_(const char *fmt, ...){
     char b[1200]; va_list ap; va_start(ap,fmt); _vsnprintf(b,sizeof b-1,fmt,ap); va_end(ap); b[sizeof b-1]=0;
     SYSTEMTIME s; GetLocalTime(&s);
@@ -43,8 +54,8 @@ static void logf_(const char *fmt, ...){
     if(g_log){
 
         static DWORD rotfail;
-        if(g_logbytes>g_logmax && (!rotfail || GetTickCount()-rotfail>60000)){ char old[MAX_PATH+8]; fclose(g_log); _snprintf(old,sizeof old,"%s.old",g_logpath); old[sizeof old-1]=0;
-            DeleteFileA(old); rotfail = MoveFileA(g_logpath,old) ? 0 : (GetTickCount()|1); g_log=fopen(g_logpath,"ab");
+        if(g_logbytes>g_logmax && (!rotfail || GetTickCount()-rotfail>60000)){ wchar_t old[410]; fclose(g_log); wcscpy(old,g_logpath); wcscat(old,L".old");
+            DeleteFileW(old); rotfail = MoveFileW(g_logpath,old) ? 0 : (GetTickCount()|1); g_log=log_fopen();
             if(g_log){ fseek(g_log,0,SEEK_END); g_logbytes=ftell(g_log); } }
         if(g_log){ int w=fprintf(g_log,"%02d:%02d:%02d.%03d [%lu] %s\n",s.wHour,s.wMinute,s.wSecond,s.wMilliseconds,GetCurrentProcessId(),b); fflush(g_log);
                    if(w>0) g_logbytes+=w; }
@@ -76,7 +87,8 @@ static struct { HMODULE m;
     BOOL (WINAPI *WritePipe)(WINUSB_INTERFACE_HANDLE,UCHAR,PUCHAR,ULONG,PULONG,LPOVERLAPPED);
     BOOL (WINAPI *AbortPipe)(WINUSB_INTERFACE_HANDLE,UCHAR); BOOL (WINAPI *ResetPipe)(WINUSB_INTERFACE_HANDLE,UCHAR); } wu;
 static int wu_load(void){
-    if(wu.m) return 1; HMODULE m=LoadLibraryExA("winusb.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32); if(!m) return 0;
+    if(wu.m) return 1; HMODULE m=NULL;
+    if(!m) m=LoadLibraryExA("winusb.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32); if(!m) return 0;
 #define F(x) if(!(*(FARPROC*)&wu.x=GetProcAddress(m,"WinUsb_" #x))) return 0;
     F(Initialize) F(Free) F(GetAssociatedInterface) F(QueryInterfaceSettings) F(QueryPipe) F(SetPipePolicy) F(ReadPipe) F(WritePipe) F(AbortPipe)
 #undef F
@@ -93,6 +105,7 @@ typedef struct Br {
     CRITICAL_SECTION ics;
     WINUSB_INTERFACE_HANDLE wu0, wuassoc, wuio; UCHAR pin, pout; ULONG mps;
     struct { OVERLAPPED ov; unsigned char b[512]; int pend; } rs[NRD]; int rnext;
+    int rderr; DWORD rderr_t;
     OVERLAPPED ovw;
     OVERLAPPED ovr; IOSB riosb; unsigned char rbuf[8192];
     unsigned char ring[RING]; int rh, rt, rc;
@@ -246,27 +259,36 @@ static void release_stale(Br *b){
     if(b->armed && GetTickCount()-b->armed_at>2000){ ring_put(b,b->line,b->linelen); b->linelen=0; b->armed=0; serve(b); }
     LeaveCriticalSection(&b->cs); }
 
+static void rd_fail(Br *b, DWORD e){
+    int hard = e==ERROR_DEVICE_NOT_CONNECTED || e==ERROR_BAD_COMMAND || e==ERROR_INVALID_HANDLE || e==ERROR_NO_SUCH_DEVICE ||
+               e==ERROR_DEVICE_REMOVED || e==ERROR_FILE_NOT_FOUND || e==ERROR_ACCESS_DENIED;
+    DWORD now=GetTickCount(); if(!b->rderr++) b->rderr_t=now;
+    if(hard || (b->rderr>3 && now-b->rderr_t>=250)){
+        logf_("WinUSB read error %lu (%d in a row): cable removed",e,b->rderr); InterlockedExchange(&b->gone,1); return; }
+    if(b->rderr<=4) logf_("WinUSB read error %lu (%d in a row): pipe reset",e,b->rderr);
+    if(wu.ResetPipe) wu.ResetPipe(b->wuio,b->pin); }
 static int wu_issue(Br *b,int i){
     b->rs[i].pend=0; ResetEvent(b->rs[i].ov.hEvent); if(b->gone||b->stop) return 0;
-    if(!wu.ReadPipe(b->wuio,b->pin,b->rs[i].b,b->mps,NULL,&b->rs[i].ov) && GetLastError()!=ERROR_IO_PENDING){
-        DWORD e=GetLastError(); logf_("WinUSB read failed (error %lu): cable removed?",e); InterlockedExchange(&b->gone,1); return 0; }
+    if(!wu.ReadPipe(b->wuio,b->pin,b->rs[i].b,b->mps,NULL,&b->rs[i].ov)){
+        DWORD e=GetLastError(); if(e!=ERROR_IO_PENDING){ rd_fail(b,e); return 0; } }
     b->rs[i].pend=1; return 1; }
 static DWORD WINAPI reader(void *arg){
-    Br *b=(Br*)arg; guard(1); int errs=0;
+    Br *b=(Br*)arg; guard(1);
     if(b->winusb){
         for(int i=0;i<NRD;i++) wu_issue(b,i);
         while(!b->stop && !b->gone){
-            int i=b->rnext; if(!b->rs[i].pend && !wu_issue(b,i)) break;
+            int i=b->rnext;
+            if(!b->rs[i].pend){
+                int others=0; for(int j=0;j<NRD;j++) others|=b->rs[j].pend;
+                int ok=wu_issue(b,i);
+                if(others){ b->rnext=(i+1)%NRD; continue; }
+                if(!ok){ if(!b->gone) Sleep(5); continue; } }
             if(WaitForSingleObject(b->rs[i].ov.hEvent,200)!=WAIT_OBJECT_0){ release_stale(b); continue; }
             DWORD got=0; BOOL ok=GetOverlappedResult(b->h,&b->rs[i].ov,&got,FALSE); b->rs[i].pend=0;
             if(!ok){ DWORD e=GetLastError(); if(b->stop) break;
-                if(e!=ERROR_OPERATION_ABORTED){
-                    int gone = e==ERROR_DEVICE_NOT_CONNECTED || e==ERROR_BAD_COMMAND || e==ERROR_GEN_FAILURE || e==ERROR_INVALID_HANDLE ||
-                               e==ERROR_NO_SUCH_DEVICE || e==ERROR_FILE_NOT_FOUND || ++errs>3;
-                    if(gone){ logf_("WinUSB read error %lu: cable removed",e); InterlockedExchange(&b->gone,1); break; }
-                    logf_("WinUSB read error %lu (%d in a row): pipe reset",e,errs); if(wu.ResetPipe) wu.ResetPipe(b->wuio,b->pin); }
+                if(e!=ERROR_OPERATION_ABORTED){ rd_fail(b,e); if(b->gone) break; if(b->rderr>4) Sleep(5); }
                 wu_issue(b,i); b->rnext=(i+1)%NRD; continue; }
-            errs=0;
+            if(b->rderr){ if(b->rderr>4) logf_("WinUSB reads work again after %d errors",b->rderr); b->rderr=0; }
             EnterCriticalSection(&b->cs); feed(b,b->rs[i].b,(int)got); serve(b); LeaveCriticalSection(&b->cs);
             if(g_trace) observe(b,b->rs[i].b,(int)got);
             wu_issue(b,i); b->rnext=(i+1)%NRD;
@@ -637,7 +659,7 @@ static void read_ini(HINSTANCE hi){
     { char tp[64]; GetPrivateProfileStringA("bridge","TestPath","",tp,sizeof tp,p); _strlwr(tp);
       MultiByteToWideChar(CP_ACP,0,tp,-1,g_testpath,64); } }
 
-#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.6 (0.17, 2026-12-22)"
+#define BRIDGE_VERSION "TactriFree EcuFlash bridge 1.7 (0.18, 2026-12-25)"
 __declspec(dllexport) const char * __cdecl TactriFreeBridgeVersion(void){ return BRIDGE_VERSION; }
 
 BOOL WINAPI DllMain(HINSTANCE hi, DWORD r, LPVOID rs){ (void)rs;
